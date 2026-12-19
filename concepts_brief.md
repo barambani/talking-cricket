@@ -1,8 +1,94 @@
 # An explicit agent harness for pull request review
 
-* **Stage** — Concept brief for a dry-run MVP.
+* **Author** — Filippo Mariotti
+* **Date** — 2026-12-19
+* **Stage** — Concept brief, revised by brainstorm for the GitHub repository backend, opencode-go model backend and credential handling.
 * **Companion documents** — [Current design](docs/designs/pr-reviewer-agent-harness.md), [brainstorm review](goldfish_brainstorm_review.md) and [design draft](design_draft.md).
 * **Scope** — This brief describes intended behaviour. It makes no claim about an existing installation, codebase, service entitlement or completed verification.
+
+> **Revision note.** The section immediately below records decisions from the latest brainstorm. It supersedes conflicting text in the earlier baseline sections that follow; those sections remain as historical background until the brief is rewritten after review.
+
+## Latest brainstorm revision (2026-12-19)
+
+### Scope changes
+
+- Add a GitHub repository backend for `github.com` only. Multi-host support stays out of this revision.
+- Support public and private repositories to which the configured GitHub API key grants access. The key owner is the authenticated GitHub account used by the harness.
+- Start with one GitHub API key and allow multiple repositories. Multiple API keys and multiple GitHub accounts are deferred to a later MVP.
+- Add two model backends usable in the same installation: `openai` and `opencode-go`. One model profile serves a whole review cycle; it is fixed in config for this MVP.
+- Keep a global dry-run switch: when enabled, every intended GitHub write is recorded as a no-op and no remote write is made.
+- Publication becomes part of the feature. The harness may post GitHub review activity; repository administration and merging are forbidden.
+
+### Model profiles and backends
+
+- Reference profiles for this MVP:
+  - `openai / gpt-6.3-astra / low` (the UI label is “6.3 Astra Light”; Pi’s catalog has no `light` effort value, and `low` is its lowest valid value for this model).
+  - `opencode-go / deepseek-v4.1-flash`, with no effort setting sent.
+- `openai` uses the OpenAI Responses API at `https://api.openai.com/v1`.
+- `opencode-go` for this model uses OpenAI chat completions at `https://opencode.ai/inference/go/openai/v1` (not Responses). Requests use model ID `deepseek-v4.1-flash`, `max_tokens`, strict JSON-schema tools where supported, and an `x-opencode-session` header per conversation. With no effort chosen, no `reasoning_effort` or thinking toggle is sent. For continued tool conversations, retained assistant reasoning is sent as `reasoning_content`; Pi sends an empty string when no reasoning is retained.
+- A model profile is provider-qualified: provider, API family/endpoint, model, effort where applicable and capabilities. Unsupported combinations fail explicitly; there is no silent substitution of provider, model, account or effort.
+- The backend contract is stateless from the provider’s point of view. The harness owns the context window and sends retained explicit context on every call. No provider conversation ID, hosted conversation storage or opaque continuation handle is relied on.
+- Each backend adapter is a codec: it translates harness-owned canonical items (instructions, messages, tool calls/results, checkpoints, steering) into provider wire format and normalizes responses into typed outcomes. Provider SDK types, auth headers, base URLs, streaming frames and response parsing stay inside the adapter.
+- Provider-returned reasoning or continuation data, where needed for a model, is retained only as an optional tagged attachment owned by the harness and bound to provider, API family, model and contract version. It is never authoritative; adapters render it only for compatible profiles.
+- Capability declarations per profile cover API family, context/output limits, tool calling, strict schemas, streaming, usage counts, refusal/incomplete outcomes and reasoning-replay requirements. A model or feature that cannot satisfy the contract fails explicitly.
+- Mechanical validation runs before and after translation: tool-call/result pairing, ordering, roles and required fields; lossy or missing mappings are hard errors.
+- Capacity is checked per request against the current profile, including instructions, items, tools, output schema, full output reservation and compaction headroom. Each profile has its own estimator and calibration key.
+- Basic compaction and the capacity guard remain part of the first working workflow even though fuller context-window management is the next improvement after a functioning workflow. Full resend is the baseline; compaction prevents long reviews from failing by construction. No provider caching savings are assumed.
+
+### Harness-owned context and config reload
+
+- The harness fully manages the context window now; improving context handling is immediate follow-up work after a functioning workflow exists.
+- Model profiles are pinned per review cycle. Active cycles finish on the profile they started with.
+- A chat command reloads config without killing the foreground process; it is a local application action, not a model decision. Reload applies to the next review cycle, where a new context epoch starts under the new profile. Already running cycles keep their original profile and context epoch.
+- Execution epochs are recorded so every model call shows the profile and adapter version that served it. Operator reload is explicit change, not silent substitution.
+- On a new cycle under a new profile, visible canonical history is preserved; incompatible private attachments do not cross cycles. Replacement or failure remains explicit, never silent truncation.
+
+### Credential handling (pass and macOS Keychain)
+
+- All backend dependencies use API keys resolved from external secret stores. No application-owned login, token renewal or credential persistence flow is used for this MVP.
+- The config file declares the secret store and every credential pointer; it contains pointers, never secret values. Supported stores are `pass` entries and macOS Keychain items (service plus account).
+- Pi-like resolution semantics: a credential is resolved when first needed, cached only in memory for the process lifetime, and never written to disk, logs, diagnostic output or child-process arguments. Empty output, timeout or a nonzero lookup exit leaves it unresolved and blocks only affected calls; status and shutdown remain available.
+- Lookup uses fixed argv lists with the configured pointer rather than an arbitrary shell command string, so config remains data. Reload clears cached credentials so future lookups use the new pointers.
+- Required credentials for this MVP: the single GitHub API key, the OpenAI API key and the opencode-go API key. GitHub permissions are validated against the required review write scope before task or cycle execution; in dry-run no remote writes are made.
+
+### GitHub backend and review actions
+
+- The GitHub adapter resolves PR URLs, reads PR metadata, discussion and review state, and acquires pinned Git source through the existing immutable-source design, using GitHub API key access for public or private repositories the key can read.
+- Intake is PR-URL based. Configured PR discovery, repository lists, age/author filters and scheduled candidate scans are abandoned.
+- Allowed GitHub writes are review activity only: submitting reviews (summary, inline comments, approve, request changes), inline comments, review-comment replies, PR comments and review-thread actions needed by the review. Administrative repository actions, labels, assignees, closing, reopening and merging are forbidden.
+- Supervised mode: a direct message such as `review this pr <url>` authorises the review run to start. Posting the review results or replies waits for operator review and confirmation.
+- Dry-run mode records intended posts as no-ops regardless of supervised or autonomous mode.
+
+### Intake, continuous tasks and monitoring
+
+- Interaction with the coordinator is via PR URLs and plain-English chat. Broader selection exists only when described and agreed in plain English with the coordinator in chat.
+- A chat agreement can produce a concrete list of PRs or a list of repositories plus conditions; the coordinator then reasons from those agreed items.
+- Match condition example: for a chosen repository, review any PR where the authenticated API-key account is in the GitHub PR’s Reviewers sidebar — that is, a review is currently requested for the account individually or the account is a member of a requested reviewer team. Titles, authors and other discovery filters are not part of this MVP.
+- An agreed continuous task can become a recurring task that the coordinator runs independently until stopped in chat, using plain English. The coordinator’s confirmation question must state explicitly that matching PRs will be reviewed and posted autonomously without further confirmation, so the operator is aware.
+- A continuous task monitors matched repositories for new matching PRs and, for any reviewed PR, checks follow-up commits and comments for discussion/replies.
+- In autonomous mode, matching reviews proceed and post without per-PR confirmation; the task’s creation is the authority. In supervised follow-ups, the coordinator asks whether to start autonomous monitoring for that PR; the answer decides.
+- Whether a new comment needs a reply is left to the reviewer’s judgment: relevant replies that contribute to improving the review may be posted. The harness must avoid treating its own posted comments as new triggers and must not create reply loops.
+- Polling runs in the foreground owner. Frequency adapts to observed activity on the repository/PR: more frequent after activity by other users, with slow backoff that resets when new activity is found. Exact intervals and bounds are configurable design settings.
+- Continuous task definitions persist, but on process restart the task is stopped and must be confirmed and started again in the new owner session. Pending steering and follow-up grants remain session-only as before.
+
+### Deferred to later MVPs
+
+- Multiple GitHub API keys and multiple GitHub accounts, including their repository/account selection rules.
+- Persistent coordinator and reviewer sessions across process runs.
+- Context-window management improvements beyond the initial capacity guard and basic compaction.
+- Multi-provider/multi-backend expansion beyond the two configured profiles.
+
+### Items still to settle
+
+- Confirm mapping the “Light” UI label to effort `low` for `gpt-6.3-astra`.
+- Exact polling defaults, backoff bounds and adaptive thresholds.
+- Dry-run default value and where it sits in config.
+- Exact guard preventing model-decided stop/start drift versus operator chat intent, including prompt-injection resistance.
+- Exact GitHub API mapping for each allowed review action and how thread resolution is represented.
+
+## Earlier baseline concept (prior to 2026-12-19 revision)
+
+* **Stage** — Concept brief for a dry-run MVP.
 
 ## Overview
 
