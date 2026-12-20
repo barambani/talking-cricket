@@ -1,22 +1,15 @@
 # talking-cricket
 
-A design for an application-controlled pull request reviewer, with portable review policies. One coordinator gathers independent evaluations, reconciles findings and presents proposed comments locally. The planned workflow is a dry run. Acknowledgement has no remote effect.
+A design for an application-controlled pull request reviewer. One coordinator gathers independent evaluations, pins repository evidence, reconciles findings; the application publisher posts authorised GitHub review activity under supervised or autonomous monitoring watches.
 
 ## Design
 
-Start with the [current design](docs/designs/pr-reviewer-agent-harness.md) for the agent loop, evidence tools, reviewer scheduling, context management and implementation plan. The [concepts brief](concepts_brief.md) explains the goals. The [brainstorm report](goldfish_brainstorm_review.md) and [draft](design_draft.md) preserve earlier reasoning.
+The [concepts brief](concepts_brief.md) is the current normative concept: GitHub.com repository backend, OpenAI and opencode-go model backends, local `pass`/Keychain credential pointers, supervised reviews, monitoring watches, review-only publication and a process-wide dry-run launch mode.
+
+The [Goldfish brainstorm review](goldfish_brainstorm_review_2026-12-19.md) records the first focused review round, and the [round-two review](goldfish_brainstorm_review_2026-12-19_round2.md) records the follow-up 15-reviewer pass against the cleaned brief.
 
 ## Review policies
 
-Use the [general review method](skills/review/SKILL.md) for a bounded change or a follow-up. It links to specialist checks when the change affects a particular surface. The [runtime configuration](skills/overlays/runtime-config/SKILL.md) and [skill audit](skills/overlays/skills-audit/SKILL.md) overlays supply evidence to the same review. Keep the references together with the skills.
+The [general review method](skills/review/SKILL.md) supplies the reviewer-side evidence and assessment rules. It links to specialist checks when a change affects a particular surface. The [runtime configuration](skills/overlays/runtime-config/SKILL.md) and [skill audit](skills/overlays/skills-audit/SKILL.md) overlays contribute evidence to the same review. Keep the references together with the skills.
 
-## Design review record
-
-The Elephant–Goldfish Model (EGM) uses independent readers to test a proposal. These reports preserve historical findings and proposed checks. They do not establish that the implementation exists or has passed verification.
-
-| Stage | Report |
-| --- | --- |
-| 5 | [Initial architecture review](zoom_out_report.md) |
-| 6 | [Comprehension test](comprehension_report.md) |
-| 7 | [Critic review](critic_report.md) |
-| 8 | [Intermediate architecture review](intermediate_zoom_out_report.md) |
+Implementation and the local config setup guide are pending; this repository currently contains the design and review method only.
