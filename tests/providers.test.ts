@@ -1,0 +1,163 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  FakeProvider,
+  OpenAIResponsesProvider,
+  OpenCodeGoProvider,
+  ProviderError,
+  capabilitiesFor,
+  probeProvider,
+  reportedUsage,
+  type FetchLike,
+} from "../src/providers.ts";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+test("OpenAI Responses adapter sends stateless context, effort and strict schema", async () => {
+  let captured: { url: string; init?: RequestInit } | undefined;
+  const fetchImpl: FetchLike = async (url, init) => {
+    captured = { url, init };
+    return jsonResponse({
+      id: "resp-1",
+      status: "completed",
+      output: [
+        { type: "message", content: [{ type: "output_text", text: "{\"ok\":true}" }] },
+      ],
+      usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 },
+    });
+  };
+  const provider = new OpenAIResponsesProvider(
+    { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+    fetchImpl,
+  );
+  const result = await provider.complete(
+    {
+      profile: { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+      system: "system",
+      messages: [{ role: "user", content: "hello" }],
+      jsonSchema: { type: "object", properties: { ok: { type: "boolean" } } },
+    },
+    "sk-test",
+    "session-1",
+  );
+  assert.equal(result.kind, "final");
+  if (result.kind === "final") {
+    assert.deepEqual(result.parsed, { ok: true });
+    assert.equal(result.usage.input, 20);
+    assert.equal(result.usage.source, "reported");
+  }
+  const body = JSON.parse(String(captured?.init?.body)) as Record<string, unknown>;
+  assert.equal(body.model, "gpt-6.3-astra");
+  assert.equal(body.store, false);
+  assert.deepEqual(body.reasoning, { effort: "low" });
+  assert.equal((captured?.init?.headers as Record<string, string>).Authorization, "Bearer sk-test");
+  assert.deepEqual(
+    (body.text as { format: { strict: boolean } }).format.strict,
+    true,
+  );
+});
+
+test("opencode-go adapter sends chat completions, max_tokens, session header and no effort", async () => {
+  let captured: { url: string; init?: RequestInit } | undefined;
+  const fetchImpl: FetchLike = async (url, init) => {
+    captured = { url, init };
+    return jsonResponse({
+      id: "os-1",
+      choices: [
+        {
+          finish_reason: "stop",
+          message: { role: "assistant", content: "{\"ok\":true}", reasoning_content: "think" },
+        },
+      ],
+      usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 },
+    });
+  };
+  const profile = { provider: "opencode-go" as const, model: "deepseek-v4.1-flash" };
+  const provider = new OpenCodeGoProvider(profile, fetchImpl);
+  const result = await provider.complete(
+    {
+      profile,
+      system: "system",
+      messages: [
+        { role: "assistant", content: "prior", reasoningContent: "prior-thought" },
+        { role: "user", content: "hello" },
+      ],
+      jsonSchema: { type: "object" },
+    },
+    "oc-test",
+    "session-42",
+  );
+  assert.equal(result.kind, "final");
+  const headers = captured?.init?.headers as Record<string, string>;
+  assert.equal(headers["x-opencode-session"], "session-42");
+  assert.equal(headers.Authorization, "Bearer oc-test");
+  const body = JSON.parse(String(captured?.init?.body)) as Record<string, unknown>;
+  assert.equal(body.model, "deepseek-v4.1-flash");
+  assert.equal(body.max_tokens, 384000);
+  assert.equal("reasoning_effort" in body, false);
+  assert.ok(typeof body.response_format === "object");
+  const messages = body.messages as Array<Record<string, unknown>>;
+  assert.equal(messages[1]?.reasoning_content, "prior-thought");
+  assert.equal(result.kind === "final" ? result.usage.source : undefined, "reported");
+});
+
+test("provider adapters classify HTTP, invalid JSON and truncated responses", async () => {
+  const profile = { provider: "opencode-go" as const, model: "deepseek-v4.1-flash" };
+  const httpFail = new OpenCodeGoProvider(profile, async () => jsonResponse({}, 500));
+  const failed = await httpFail.complete(
+    { profile, system: "s", messages: [{ role: "user", content: "u" }] },
+    "k",
+    "sess",
+  );
+  assert.equal(failed.kind, "transport_error");
+  if (failed.kind === "transport_error") assert.equal(failed.retryable, true);
+
+  const truncated = new OpenCodeGoProvider(profile, async () =>
+    jsonResponse({ choices: [{ finish_reason: "length", message: { content: "x" } }] }),
+  );
+  const truncatedResult = await truncated.complete(
+    { profile, system: "s", messages: [{ role: "user", content: "u" }] },
+    "k",
+    "sess",
+  );
+  assert.equal(truncatedResult.kind, "incomplete");
+
+  const invalidJson = new OpenCodeGoProvider(profile, async () =>
+    jsonResponse({ choices: [{ finish_reason: "stop", message: { content: "not json" } }] }),
+  );
+  const invalidJsonResult = await invalidJson.complete(
+    {
+      profile,
+      system: "s",
+      messages: [{ role: "user", content: "u" }],
+      jsonSchema: { type: "object" },
+    },
+    "k",
+    "sess",
+  );
+  assert.equal(invalidJsonResult.kind, "incomplete");
+});
+
+test("capabilities are profile-qualified and probe requires strict JSON ok", async () => {
+  assert.equal(capabilitiesFor({ provider: "openai", model: "gpt-6.3-astra" }).apiFamily, "openai-responses");
+  assert.equal(
+    capabilitiesFor({ provider: "opencode-go", model: "deepseek-v4.1-flash" }).apiFamily,
+    "openai-completions",
+  );
+  assert.throws(
+    () => capabilitiesFor({ provider: "openai", model: "unknown" }),
+    (error: unknown) => error instanceof ProviderError && error.code === "profile_unsupported",
+  );
+  const provider = new FakeProvider(
+    { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+    () => ({ kind: "final", text: "{\"ok\":true}", parsed: { ok: true }, usage: reportedUsage(1, 1, 0, 2) }),
+  );
+  const probe = await probeProvider(provider, "k", "probe-session");
+  assert.equal(probe.outcome, "passed");
+  assert.equal(provider.calls.length, 1);
+});

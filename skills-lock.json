@@ -1,0 +1,21 @@
+{
+  "skills": {
+    "typescript-advanced-types": {
+      "commit": "ec7a90c03fcb6a453bf79e14de611b23d04c1c53",
+      "computedHash": "4ec5abb7c8d48abd6dfea0c4acd9816b5e114ac4c8da9be0fdac68bed92e9abf",
+      "installMode": "copy",
+      "skillPath": "plugins/javascript-typescript/skills/typescript-advanced-types/SKILL.md",
+      "source": "wshobson/agents",
+      "sourceType": "github"
+    },
+    "typescript-discriminated-unions": {
+      "commit": "170074a0df9b07f4a4a78e3596ec1edf06a14da7",
+      "computedHash": "a246ddf02c9335402f1f5fffc5aa17cebb6bca2726481a8f19cd5dfb80774c17",
+      "installMode": "copy",
+      "skillPath": "skills/typescript-discriminated-unions/SKILL.md",
+      "source": "mkosir/typescript-style-guide",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
