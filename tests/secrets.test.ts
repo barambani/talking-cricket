@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { validateConfig } from "../src/config.ts";
+import { createLogger } from "../src/log.ts";
 import {
   SecretError,
   SecretResolver,
@@ -131,4 +132,27 @@ test("resolver rejects unconfigured role with typed error", async () => {
     },
   );
   void resolver;
+});
+
+test("secret resolver logs pointer health without secret values", async () => {
+  const lines: string[] = [];
+  const logger = createLogger({
+    level: "debug",
+    sink: (line) => lines.push(line),
+  });
+  const resolver = new SecretResolver(config(), {
+    logger,
+    runner: async () => ({
+      code: 0,
+      stdout: "super-secret-value\n",
+      stderr: "",
+      timedOut: false,
+    }),
+  });
+  assert.equal(await resolver.resolve("github"), "super-secret-value");
+  assert.equal(await resolver.resolve("github"), "super-secret-value");
+  const text = lines.join("");
+  assert.ok(text.includes("secret.resolved"));
+  assert.ok(text.includes("keychain:tc-github#token"));
+  assert.ok(!text.includes("super-secret-value"));
 });

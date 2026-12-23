@@ -31,12 +31,15 @@ Strict type checking (`npm run typecheck`) requires installing the optional dev 
 
 ```bash
 node src/main.ts tui
+node src/main.ts probe
 node src/main.ts review https://github.com/<owner>/<repo>/pull/<number>
 node src/main.ts status
 node src/main.ts --help
 ```
 
-Add `--dry-run` to record intended writes as no-ops for the whole process lifetime.
+Add `--dry-run` to record intended writes as no-ops for the whole process lifetime. Profile admission requires a fresh passing `probe` record for the active profile (30-day freshness).
+
+Structured JSON-lines logs go to `talking-cricket.log` beside `workflow.sqlite` (shown by `status`); use `--log-level debug` for triage. Secrets, bodies and reasoning are never logged.
 
 ## Review policies
 

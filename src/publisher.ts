@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { CycleRecord, Store, WriteIntentMode, WriteIntentRecord } from "./store.ts";
 import { GitHubError, type InlineDraft, type MarkerMatch, type PullEvidence } from "./github.ts";
+import { NOOP_LOGGER, type Logger } from "./log.ts";
 
 export interface PublisherGitHub {
   fetchEvidence(owner: string, repo: string, number: number): Promise<PullEvidence>;
@@ -34,6 +35,7 @@ export interface PublisherGitHub {
     number: number,
     marker: string,
   ): Promise<readonly MarkerMatch[]>;
+  resolveThread(threadNodeId: string, resolve: boolean): Promise<{ readonly id: string }>;
 }
 
 export interface ReviewDraft {
@@ -186,6 +188,102 @@ export function createPublishConfirmation(
   return { id, payloadDigest: digest, pinDigest };
 }
 
+export interface SimpleActionPayload {
+  readonly kind: "pr_comment" | "reply_comment";
+  readonly body: string;
+  readonly commentId: string | null;
+}
+
+export interface ThreadActionPayload {
+  readonly threadNodeId: string;
+  readonly resolve: boolean;
+}
+
+export function simpleActionPayload(input: {
+  readonly kind: "pr_comment" | "reply_comment";
+  readonly body: string;
+  readonly commentId?: string;
+}): SimpleActionPayload {
+  return { kind: input.kind, body: input.body, commentId: input.commentId ?? null };
+}
+
+export function threadActionPayload(input: {
+  readonly threadNodeId: string;
+  readonly resolve: boolean;
+}): ThreadActionPayload {
+  return { threadNodeId: input.threadNodeId, resolve: input.resolve };
+}
+
+export function createSimpleActionConfirmation(
+  store: Store,
+  input: {
+    readonly cycle: CycleRecord;
+    readonly kind: "pr_comment" | "reply_comment";
+    readonly body: string;
+    readonly commentId?: string;
+    readonly actingPrincipal: string;
+    readonly id?: string;
+  },
+): { readonly id: string; readonly payloadDigest: string; readonly pinDigest: string } {
+  if (input.body.trim().length === 0) throw new PublisherError("invalid_payload", "comment body is empty");
+  if (input.kind === "reply_comment" && (input.commentId === undefined || input.commentId.trim().length === 0)) {
+    throw new PublisherError("invalid_payload", "reply requires commentId");
+  }
+  const payload = simpleActionPayload(input);
+  const digest = payloadDigest(payload);
+  const pinDigest = cyclePinDigest(input.cycle);
+  const id = input.id ?? randomUUID();
+  store.createConfirmation({
+    id,
+    kind: "publish_review",
+    subjectJson: JSON.stringify({ cycleId: input.cycle.id, action: input.kind }),
+    version: 1,
+    payloadDigest: digest,
+    pinDigest,
+    scopeJson: JSON.stringify({ kind: input.kind, commentId: input.commentId ?? null }),
+    actingPrincipal: input.actingPrincipal,
+  });
+  return { id, payloadDigest: digest, pinDigest };
+}
+
+export function createThreadActionConfirmation(
+  store: Store,
+  input: {
+    readonly cycle: CycleRecord;
+    readonly threadNodeId: string;
+    readonly resolve: boolean;
+    readonly actingPrincipal: string;
+    readonly id?: string;
+  },
+): { readonly id: string; readonly payloadDigest: string; readonly pinDigest: string } {
+  if (input.threadNodeId.trim().length === 0) {
+    throw new PublisherError("invalid_payload", "threadNodeId is required");
+  }
+  const payload = threadActionPayload(input);
+  const digest = payloadDigest(payload);
+  const pinDigest = cyclePinDigest(input.cycle);
+  const id = input.id ?? randomUUID();
+  store.createConfirmation({
+    id,
+    kind: "publish_review",
+    subjectJson: JSON.stringify({ cycleId: input.cycle.id, action: "thread" }),
+    version: 1,
+    payloadDigest: digest,
+    pinDigest,
+    scopeJson: JSON.stringify({ threadNodeId: input.threadNodeId, resolve: input.resolve }),
+    actingPrincipal: input.actingPrincipal,
+  });
+  return { id, payloadDigest: digest, pinDigest };
+}
+
+function notePublisherAuthFailure(store: Store, intent: WriteIntentRecord): void {
+  const binding = store.getCredentialBinding(intent.credentialPointer, "github");
+  if (binding !== undefined) {
+    store.setCredentialBindingState(intent.credentialPointer, "github", "invalid");
+  }
+  store.invalidatePendingConfirmations();
+}
+
 function assertConfirmation(
   store: Store,
   input: {
@@ -336,8 +434,10 @@ export async function publishReview(input: {
   readonly actingPrincipal: string;
   readonly credentialPointer: string;
   readonly intentId?: string;
+  readonly logger?: Logger;
 }): Promise<{ readonly intent: WriteIntentRecord; readonly reason?: string; readonly remoteId?: string }> {
   validateDraftShape(input.draft);
+  const logger = (input.logger ?? NOOP_LOGGER).child({ scope: "publisher" });
   const target = targetForCycle(input.cycle);
   const payload = reviewPayload(input.draft, input.permittedActions);
   const digest = payloadDigest(payload);
@@ -379,7 +479,18 @@ export async function publishReview(input: {
     actingPrincipal: input.actingPrincipal,
     credentialPointer: input.credentialPointer,
   });
-  if (input.mode === "dry_run") return { intent };
+  logger.info("publish.intent_created", {
+    intentId: intent.id,
+    cycleId: input.cycle.id,
+    kind: intent.kind,
+    mode: input.mode,
+    event: payload.event,
+    inlineComments: payload.inlineComments.length,
+  });
+  if (input.mode === "dry_run") {
+    logger.info("publish.dry_run_noop", { intentId: intent.id, kind: intent.kind });
+    return { intent };
+  }
   return await dispatchReviewIntent({ ...input, target, payload, marker, intent });
 }
 
@@ -392,7 +503,9 @@ async function dispatchReviewIntent(input: {
   readonly payload: ReviewPayload;
   readonly marker: string;
   readonly intent: WriteIntentRecord;
+  readonly logger?: Logger;
 }): Promise<{ readonly intent: WriteIntentRecord; readonly reason?: string; readonly remoteId?: string }> {
+  const logger = (input.logger ?? NOOP_LOGGER).child({ scope: "publisher" });
   let evidence: PullEvidence;
   try {
     evidence = await input.github.fetchEvidence(
@@ -402,15 +515,22 @@ async function dispatchReviewIntent(input: {
     );
   } catch (error) {
     const reason = error instanceof GitHubError ? error.code : "github_error";
+    logger.warn("publish.validation_failed", { intentId: input.intent.id, reason });
     return { intent: recordFailedIntent(input.store, input.intent.id, reason, 1), reason };
   }
   if (evidence.comparisonFingerprint !== input.cycle.comparisonFingerprint) {
     const reason = "review_stale_at_post";
+    logger.warn("publish.validation_failed", { intentId: input.intent.id, reason });
     return { intent: recordFailedIntent(input.store, input.intent.id, reason, 1), reason };
   }
   const anchorCheck = validateInlineAnchors(input.draft.inlineComments, evidence);
   if (!anchorCheck.ok) {
     const reason = "anchor_invalid_at_post";
+    logger.warn("publish.validation_failed", {
+      intentId: input.intent.id,
+      reason,
+      detail: anchorCheck.reason,
+    });
     input.store.addWriteAttempt(input.intent.id, 1, "failed", JSON.stringify({ reason, detail: anchorCheck.reason }));
     return { intent: input.store.updateWriteIntentOutcome(input.intent.id, "failed"), reason };
   }
@@ -431,10 +551,16 @@ async function dispatchReviewIntent(input: {
     );
     input.store.addWriteAttempt(input.intent.id, 1, "posted", JSON.stringify({ remoteId: result.id }));
     const intent = input.store.updateWriteIntentOutcome(input.intent.id, "posted", result.id);
+    logger.info("publish.posted", {
+      intentId: input.intent.id,
+      kind: intent.kind,
+      remoteId: result.id,
+    });
     return { intent, remoteId: result.id };
   } catch (error) {
     if (error instanceof GitHubError) {
       if (error.code === "network_unknown" || error.code === "rate_limited" || error.code === "governor_blocked") {
+        logger.warn("publish.indeterminate", { intentId: input.intent.id, reason: error.code, status: error.status });
         input.store.addWriteAttempt(
           input.intent.id,
           1,
@@ -443,6 +569,8 @@ async function dispatchReviewIntent(input: {
         );
         return { intent: input.store.updateWriteIntentOutcome(input.intent.id, "indeterminate"), reason: error.code };
       }
+      if (error.code === "unauthenticated") notePublisherAuthFailure(input.store, input.intent);
+      logger.warn("publish.failed", { intentId: input.intent.id, reason: error.code, status: error.status });
       input.store.addWriteAttempt(
         input.intent.id,
         1,
@@ -474,22 +602,23 @@ export async function publishSimpleAction(input: {
   readonly body: string;
   readonly commentId?: string;
   readonly intentId?: string;
+  readonly logger?: Logger;
 }): Promise<{ readonly intent: WriteIntentRecord; readonly reason?: string; readonly remoteId?: string }> {
+  const logger = (input.logger ?? NOOP_LOGGER).child({ scope: "publisher" });
   const target = targetForCycle(input.cycle);
-  const event = buildEvent({ complete: true, blocking: false }, input.permittedActions);
-  void event;
+  if (input.body.trim().length === 0) throw new PublisherError("invalid_payload", "comment body is empty");
+  if (input.kind === "reply_comment" && (input.commentId === undefined || input.commentId.trim().length === 0)) {
+    throw new PublisherError("invalid_payload", "reply requires commentId");
+  }
   const allowed =
     input.kind === "pr_comment"
       ? input.permittedActions.includes("comment") || input.permittedActions.includes("approve")
       : input.permittedActions.includes("reply") || input.permittedActions.includes("comment") || input.permittedActions.includes("approve");
   if (!allowed) throw new PublisherError("unsupported_action", `${input.kind} is not permitted`);
-  if (input.body.trim().length === 0) throw new PublisherError("invalid_payload", "comment body is empty");
-  if (input.kind === "reply_comment" && (input.commentId === undefined || input.commentId.trim().length === 0)) {
-    throw new PublisherError("invalid_payload", "reply requires commentId");
-  }
+  const payload = simpleActionPayload(input);
+  const digest = payloadDigest(payload);
+  const pinDigest = cyclePinDigest(input.cycle);
   if (input.mode === "live" && input.authority.kind === "supervised") {
-    const digest = payloadDigest({ kind: input.kind, body: input.body, commentId: input.commentId ?? null });
-    const pinDigest = cyclePinDigest(input.cycle);
     assertConfirmation(input.store, {
       confirmationId: input.authority.confirmationId,
       cycle: input.cycle,
@@ -501,7 +630,6 @@ export async function publishSimpleAction(input: {
     assertWatchAuthority(input.store, input.authority);
   }
   const intentId = input.intentId ?? randomUUID();
-  const payload = { kind: input.kind, body: input.body, commentId: input.commentId ?? null };
   const marker = markerFor(intentId);
   const intent = input.store.createWriteIntent({
     id: intentId,
@@ -509,18 +637,36 @@ export async function publishSimpleAction(input: {
     kind: input.kind,
     targetJson: JSON.stringify(target),
     payloadJson: JSON.stringify(payload),
-    bodyDigest: payloadDigest(payload),
+    bodyDigest: digest,
     marker,
     mode: input.mode,
     authorisingOriginJson: stableStringify(input.authority),
     actingPrincipal: input.actingPrincipal,
     credentialPointer: input.credentialPointer,
   });
-  if (input.mode === "dry_run") return { intent };
+  logger.info("publish.intent_created", {
+    intentId: intent.id,
+    cycleId: input.cycle.id,
+    kind: intent.kind,
+    mode: input.mode,
+  });
+  if (input.mode === "dry_run") {
+    logger.info("publish.dry_run_noop", { intentId: intent.id, kind: intent.kind });
+    return { intent };
+  }
   const conflict = unresolvedConflict(input.store, target, intentId);
   if (conflict !== undefined) {
     throw new PublisherError("unresolved_write_intent", `unresolved write intent ${conflict.id} blocks this PR`);
   }
+  const freshness = await validateLiveFreshness({
+    store: input.store,
+    github: input.github,
+    cycle: input.cycle,
+    target,
+    intentId,
+    logger,
+  });
+  if (!freshness.ok) return { intent: freshness.intent, reason: freshness.reason };
   try {
     const result =
       input.kind === "pr_comment"
@@ -538,29 +684,182 @@ export async function publishSimpleAction(input: {
             withMarker(input.body, marker),
           );
     input.store.addWriteAttempt(intentId, 1, "posted", JSON.stringify({ remoteId: result.id }));
+    logger.info("publish.posted", { intentId, kind: intent.kind, remoteId: result.id });
     return {
       intent: input.store.updateWriteIntentOutcome(intentId, "posted", result.id),
       remoteId: result.id,
     };
   } catch (error) {
-    if (error instanceof GitHubError) {
-      if (error.code === "network_unknown" || error.code === "rate_limited" || error.code === "governor_blocked") {
-        input.store.addWriteAttempt(intentId, 1, "indeterminate", JSON.stringify({ code: error.code }));
-        return { intent: input.store.updateWriteIntentOutcome(intentId, "indeterminate"), reason: error.code };
-      }
-      input.store.addWriteAttempt(intentId, 1, "failed", JSON.stringify({ code: error.code }));
-      return { intent: input.store.updateWriteIntentOutcome(intentId, "failed"), reason: error.code };
-    }
-    input.store.addWriteAttempt(intentId, 1, "indeterminate", JSON.stringify({ code: "unknown_error" }));
-    return { intent: input.store.updateWriteIntentOutcome(intentId, "indeterminate"), reason: "unknown_error" };
+    return await recordActionFailure(input.store, intent, error, logger);
   }
+}
+
+export async function publishThreadAction(input: {
+  readonly store: Store;
+  readonly github: PublisherGitHub;
+  readonly cycle: CycleRecord;
+  readonly mode: WriteIntentMode;
+  readonly authority: PublishAuthority;
+  readonly permittedActions: readonly string[];
+  readonly actingPrincipal: string;
+  readonly credentialPointer: string;
+  readonly threadNodeId: string;
+  readonly resolve: boolean;
+  readonly intentId?: string;
+  readonly logger?: Logger;
+}): Promise<{ readonly intent: WriteIntentRecord; readonly reason?: string; readonly remoteId?: string }> {
+  const logger = (input.logger ?? NOOP_LOGGER).child({ scope: "publisher" });
+  const target = targetForCycle(input.cycle);
+  if (!input.permittedActions.includes("resolve_thread")) {
+    throw new PublisherError("unsupported_action", "thread action is not permitted");
+  }
+  if (input.threadNodeId.trim().length === 0) {
+    throw new PublisherError("invalid_payload", "threadNodeId is required");
+  }
+  const payload = threadActionPayload({
+    threadNodeId: input.threadNodeId,
+    resolve: input.resolve,
+  });
+  const digest = payloadDigest(payload);
+  const pinDigest = cyclePinDigest(input.cycle);
+  if (input.mode === "live" && input.authority.kind === "supervised") {
+    assertConfirmation(input.store, {
+      confirmationId: input.authority.confirmationId,
+      cycle: input.cycle,
+      payloadDigest: digest,
+      pinDigest,
+      actingPrincipal: input.actingPrincipal,
+    });
+  } else if (input.authority.kind === "watch") {
+    assertWatchAuthority(input.store, input.authority);
+  }
+  const intentId = input.intentId ?? randomUUID();
+  const marker = markerFor(intentId);
+  const intent = input.store.createWriteIntent({
+    id: intentId,
+    cycleId: input.cycle.id,
+    kind: input.resolve ? "resolve_thread" : "unresolve_thread",
+    targetJson: JSON.stringify({ ...target, threadNodeId: input.threadNodeId }),
+    payloadJson: JSON.stringify(payload),
+    bodyDigest: digest,
+    marker,
+    mode: input.mode,
+    authorisingOriginJson: stableStringify(input.authority),
+    actingPrincipal: input.actingPrincipal,
+    credentialPointer: input.credentialPointer,
+  });
+  logger.info("publish.intent_created", {
+    intentId: intent.id,
+    cycleId: input.cycle.id,
+    kind: intent.kind,
+    mode: input.mode,
+  });
+  if (input.mode === "dry_run") {
+    logger.info("publish.dry_run_noop", { intentId: intent.id, kind: intent.kind });
+    return { intent };
+  }
+  const conflict = unresolvedConflict(input.store, target, intentId);
+  if (conflict !== undefined) {
+    throw new PublisherError("unresolved_write_intent", `unresolved write intent ${conflict.id} blocks this PR`);
+  }
+  const freshness = await validateLiveFreshness({
+    store: input.store,
+    github: input.github,
+    cycle: input.cycle,
+    target,
+    intentId,
+    logger,
+  });
+  if (!freshness.ok) return { intent: freshness.intent, reason: freshness.reason };
+  try {
+    const result = await input.github.resolveThread(input.threadNodeId, input.resolve);
+    input.store.addWriteAttempt(intentId, 1, "posted", JSON.stringify({ remoteId: result.id }));
+    logger.info("publish.posted", { intentId, kind: intent.kind, remoteId: result.id });
+    return {
+      intent: input.store.updateWriteIntentOutcome(intentId, "posted", result.id),
+      remoteId: result.id,
+    };
+  } catch (error) {
+    return await recordActionFailure(input.store, intent, error, logger);
+  }
+}
+
+async function validateLiveFreshness(input: {
+  readonly store: Store;
+  readonly github: PublisherGitHub;
+  readonly cycle: CycleRecord;
+  readonly target: TargetRef;
+  readonly intentId: string;
+  readonly logger?: Logger;
+}): Promise<
+  | { readonly ok: true }
+  | { readonly ok: false; readonly intent: WriteIntentRecord; readonly reason: string }
+> {
+  const logger = (input.logger ?? NOOP_LOGGER).child({ scope: "publisher" });
+  let evidence: PullEvidence;
+  try {
+    evidence = await input.github.fetchEvidence(
+      input.target.owner,
+      input.target.repo,
+      input.target.number,
+    );
+  } catch (error) {
+    const reason = error instanceof GitHubError ? error.code : "github_error";
+    logger.warn("publish.validation_failed", { intentId: input.intentId, reason });
+    input.store.addWriteAttempt(input.intentId, 1, "failed", JSON.stringify({ reason }));
+    return {
+      ok: false,
+      intent: input.store.updateWriteIntentOutcome(input.intentId, "failed"),
+      reason,
+    };
+  }
+  if (evidence.comparisonFingerprint !== input.cycle.comparisonFingerprint) {
+    const reason = "review_stale_at_post";
+    logger.warn("publish.validation_failed", { intentId: input.intentId, reason });
+    input.store.addWriteAttempt(input.intentId, 1, "failed", JSON.stringify({ reason }));
+    return {
+      ok: false,
+      intent: input.store.updateWriteIntentOutcome(input.intentId, "failed"),
+      reason,
+    };
+  }
+  return { ok: true };
+}
+
+async function recordActionFailure(
+  store: Store,
+  intent: WriteIntentRecord,
+  error: unknown,
+  logger: Logger,
+): Promise<{ readonly intent: WriteIntentRecord; readonly reason?: string }> {
+  if (error instanceof GitHubError) {
+    if (error.code === "unauthenticated") notePublisherAuthFailure(store, intent);
+    if (error.code === "network_unknown" || error.code === "rate_limited" || error.code === "governor_blocked") {
+      logger.warn("publish.indeterminate", { intentId: intent.id, reason: error.code, status: error.status });
+      store.addWriteAttempt(intent.id, 1, "indeterminate", JSON.stringify({ code: error.code }));
+      return { intent: store.updateWriteIntentOutcome(intent.id, "indeterminate"), reason: error.code };
+    }
+    logger.warn("publish.failed", { intentId: intent.id, reason: error.code, status: error.status });
+    store.addWriteAttempt(
+      intent.id,
+      1,
+      "failed",
+      JSON.stringify({ code: error.code, status: error.status ?? null }),
+    );
+    return { intent: store.updateWriteIntentOutcome(intent.id, "failed"), reason: error.code };
+  }
+  logger.warn("publish.indeterminate", { intentId: intent.id, reason: "unknown_error" });
+  store.addWriteAttempt(intent.id, 1, "indeterminate", JSON.stringify({ code: "unknown_error" }));
+  return { intent: store.updateWriteIntentOutcome(intent.id, "indeterminate"), reason: "unknown_error" };
 }
 
 export async function reconcileIntent(input: {
   readonly store: Store;
   readonly github: PublisherGitHub;
   readonly intentId: string;
+  readonly logger?: Logger;
 }): Promise<WriteIntentRecord> {
+  const logger = (input.logger ?? NOOP_LOGGER).child({ scope: "publisher" });
   const intent = input.store.getWriteIntent(input.intentId);
   if (intent === undefined) throw new PublisherError("invalid_payload", "write intent not found");
   if (intent.outcome !== "indeterminate") return intent;
@@ -571,6 +870,10 @@ export async function reconcileIntent(input: {
     target.number,
     intent.marker,
   );
+  logger.debug("publish.reconcile_checked", {
+    intentId: intent.id,
+    markerMatches: matches.length,
+  });
   if (matches.length === 0) return intent;
   if (matches.length > 1) {
     input.store.addWriteAttempt(intent.id, 2, "indeterminate", JSON.stringify({ reason: "marker_conflict", count: matches.length }));
@@ -579,5 +882,7 @@ export async function reconcileIntent(input: {
   const match = matches[0];
   if (match === undefined) return intent;
   input.store.addWriteAttempt(intent.id, 2, "posted", JSON.stringify({ reconciled: true, remoteId: match.id }));
-  return input.store.updateWriteIntentOutcome(intent.id, "posted", match.id);
+  const reconciled = input.store.updateWriteIntentOutcome(intent.id, "posted", match.id);
+  logger.info("publish.reconciled", { intentId: intent.id, remoteId: match.id });
+  return reconciled;
 }

@@ -9,6 +9,8 @@ import {
   matchRequestedReviewer,
   parsePrUrl,
   type FetchLike,
+  type PullEvidence,
+  type PullSummary,
 } from "../src/github.ts";
 
 function jsonResponse(body: unknown, status = 200, headers?: Record<string, string>): Response {
@@ -232,3 +234,131 @@ test("fetchEvidence pins comparison and external activity digest excludes harnes
   };
   assert.equal(externalActivityDigest(changedMarkerEvidence), digestWithMarker);
 });
+
+test("conditional reads send validators, return cached 304 data, and ignore incomplete validators", async () => {
+  const seenHeaders: Array<Record<string, string>> = [];
+  const conditionalClient = new GitHubClient({
+    token: "t",
+    fetchImpl: async (_url, init) => {
+      seenHeaders.push((init?.headers ?? {}) as Record<string, string>);
+      return new Response(null, { status: 304, headers: { etag: "v1" } });
+    },
+  });
+  const cachedPull = pullSummaryForTest();
+  const reused = await conditionalClient.listOpenPulls("acme", "widget", {
+    complete: true,
+    etag: "v1",
+    coverageBoundary: "pulls:1",
+    cached: [cachedPull],
+  });
+  assert.equal(reused.notModified, true);
+  assert.equal(reused.pulls.length, 1);
+  assert.equal(seenHeaders[0]?.["If-None-Match"], "v1");
+  assert.equal(seenHeaders[0]?.["If-Modified-Since"], undefined);
+
+  const fullHeaders: Array<Record<string, string>> = [];
+  const fullClient = new GitHubClient({
+    token: "t",
+    fetchImpl: async (_url, init) => {
+      fullHeaders.push((init?.headers ?? {}) as Record<string, string>);
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "content-type": "application/json", etag: "v2", "last-modified": "Wed, 01 Jan 2026 00:00:00 GMT" },
+      });
+    },
+  });
+  const fresh = await fullClient.listOpenPulls("acme", "widget", {
+    complete: false,
+    etag: "v1",
+    cached: [cachedPull],
+  });
+  assert.equal(fresh.notModified, false);
+  assert.equal(fresh.validator.etag, "v2");
+  assert.equal(fresh.validator.lastModified, "Wed, 01 Jan 2026 00:00:00 GMT");
+  assert.equal(fullHeaders[0]?.["If-None-Match"], undefined);
+
+  const discussionClient = makeClient({
+    "GET /repos/acme/widget/issues/7/comments": () =>
+      new Response(JSON.stringify([{ id: 1, user: { login: "x" }, body: "hi" }]), {
+        status: 200,
+        headers: { "content-type": "application/json", etag: "disc-1" },
+      }),
+  });
+  const discussion = await discussionClient.listIssueComments("acme", "widget", 7);
+  assert.equal(discussion.complete, true);
+  assert.equal(discussion.notModified, false);
+  assert.equal(discussion.validator.etag, "disc-1");
+  assert.equal(discussion.items[0]?.body, "hi");
+});
+
+function pullSummaryForTest(): PullSummary {
+  return {
+    owner: "acme",
+    repo: "widget",
+    repoFullName: "acme/widget",
+    number: 7,
+    title: "Fix",
+    body: "body",
+    state: "open",
+    draft: false,
+    merged: false,
+    userLogin: "author",
+    baseSha: "base",
+    headSha: "head",
+    headRepoFullName: "acme/widget",
+    baseRepoFullName: "acme/widget",
+    requestedReviewers: ["alice"],
+    requestedTeams: [],
+    updatedAt: "2026-01-01T00:00:00Z",
+  };
+}
+
+
+test("external activity digest excludes recorded remote IDs even without markers", () => {
+  const ev = evidenceForPostedIds([
+    { id: "10", author: "alice", body: "own posted comment" },
+    { id: "11", author: "human", body: "external comment" },
+  ]);
+  const quiet = externalActivityDigest(ev, { issueComments: new Set(["10"]) });
+  const changedOwn = evidenceForPostedIds([
+    { id: "10", author: "alice", body: "edited own posted comment" },
+    { id: "11", author: "human", body: "external comment" },
+  ]);
+  assert.equal(externalActivityDigest(changedOwn, { issueComments: new Set(["10"]) }), quiet);
+  const changedExternal = evidenceForPostedIds([
+    { id: "10", author: "alice", body: "own posted comment" },
+    { id: "11", author: "human", body: "changed external comment" },
+  ]);
+  assert.notEqual(externalActivityDigest(changedExternal, { issueComments: new Set(["10"]) }), quiet);
+});
+
+function evidenceForPostedIds(issueComments: PullEvidence["issueComments"]): PullEvidence {
+  const files: PullEvidence["files"] = [];
+  return {
+    owner: "acme",
+    repo: "widget",
+    repoFullName: "acme/widget",
+    number: 7,
+    title: "Fix",
+    body: "body",
+    state: "open",
+    draft: false,
+    merged: false,
+    userLogin: "author",
+    baseSha: "base",
+    headSha: "head",
+    mergeBaseSha: "base",
+    headRepoFullName: "acme/widget",
+    baseRepoFullName: "acme/widget",
+    requestedReviewers: ["alice"],
+    requestedTeams: [],
+    files,
+    filesComplete: true,
+    issueComments,
+    reviewComments: [],
+    reviews: [],
+    discussionComplete: true,
+    comparisonFingerprint: comparisonFingerprintFrom({ baseSha: "base", headSha: "head", files }),
+    fetchedAt: 1,
+  };
+}

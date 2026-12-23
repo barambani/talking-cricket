@@ -206,11 +206,22 @@ test("pollOnce claims matching PR event once and respects unevaluable team membe
       }),
       { ownerSession: "session-1", configGeneration: 1, profileJson: "{}" },
     );
+    const priors: unknown[] = [];
+    const evidencePriors: Array<unknown> = [];
     const github: PollGitHub = {
       async getAuthenticatedUser() {
         return { id: 1, login: "alice", principal: "1:alice" };
       },
-      async listOpenPulls() {
+      async listOpenPulls(_owner, _repo, prior) {
+        priors.push(prior);
+        if (prior?.complete === true && prior.cached !== undefined) {
+          return {
+            pulls: prior.cached,
+            complete: true,
+            notModified: true,
+            validator: { complete: true, etag: "etag-1", coverageBoundary: "pulls:2" },
+          };
+        }
         return {
           pulls: [
             pullSummary(),
@@ -221,10 +232,21 @@ test("pollOnce claims matching PR event once and respects unevaluable team membe
             }),
           ],
           complete: true,
+          notModified: false,
+          validator: { complete: true, etag: "etag-1", coverageBoundary: "pulls:2" },
         };
       },
-      async fetchEvidence(_owner, _repo, number) {
-        return evidence({ number });
+      async fetchEvidence(_owner, _repo, number, prior) {
+        evidencePriors.push(prior);
+        return {
+          ...evidence({ number }),
+          validators: {
+            issueComments: { complete: true, etag: "comments-1", coverageBoundary: "d:0" },
+            reviewComments: { complete: true, etag: "reviews-1", coverageBoundary: "d:0" },
+            reviews: { complete: true, etag: "review-bodies-1", coverageBoundary: "d:0" },
+            files: { complete: true, etag: "files-1", coverageBoundary: "f:1" },
+          },
+        };
       },
       async listUserTeams() {
         throw new Error("no org permission");
@@ -259,6 +281,14 @@ test("pollOnce claims matching PR event once and respects unevaluable team membe
     assert.equal(second.claimed, 0);
     assert.equal(second.processed, 0);
     assert.equal(reviews.length, 1);
+    assert.equal(priors[0], undefined);
+    assert.equal((priors[1] as { cached?: readonly unknown[] } | undefined)?.cached?.length, 2);
+    assert.equal(evidencePriors[0], undefined);
+    assert.equal(
+      (evidencePriors[1] as { issueComments?: { etag?: string } } | undefined)?.issueComments?.etag,
+      "comments-1",
+    );
     assert.equal(store.getPrWatermark(watch.activation.id, "acme/widget", 7, "pr_activity")?.completeness, "complete");
+    assert.equal(store.getPrWatermark(watch.activation.id, "acme/widget", 0, "open_pulls")?.stream, "open_pulls");
   });
 });

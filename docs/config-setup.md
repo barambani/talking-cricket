@@ -87,7 +87,17 @@ node src/main.ts validate-config
 
 Valid output includes the schema version, active profile, reviewer count, polling settings and source path. Invalid output is JSON diagnostics with code, field path, affected scope and remediation. Startup and reload are all-or-nothing; a rejected reload keeps the previous config generation.
 
-## 4. Run
+## 4. Record a capability probe
+
+Profile admission requires a fresh passing capability probe for the active provider/model/effort and adapter contract version (valid for 30 days). Run one real strict-schema probe after setting the provider credential:
+
+```bash
+node src/main.ts probe
+```
+
+This makes one small live provider call, records the result in the workflow database and prints the outcome. Reviews, polling and the TUI refuse to start with `capability_unsupported` until a passing probe exists; a failed probe exits nonzero. Re-run after changing profile, endpoint, model, effort or adapter version.
+
+## 5. Run
 
 ```bash
 node src/main.ts tui
@@ -96,6 +106,12 @@ node src/main.ts status
 ```
 
 Add `--dry-run` to record intended GitHub writes as no-ops without making remote writes. Dry-run is fixed for that process lifetime; restart without the flag to change it.
+
+## Logging and triage
+
+Every application instance writes structured JSON-lines logs to `talking-cricket.log` beside `workflow.sqlite` (default `~/.talking-cricket/agent/talking-cricket.log`). `status` prints the active `logPath`. Set detail with `--log-level debug` or `TALKING_CRICKET_LOG_LEVEL=debug`; levels are `debug`, `info`, `warn`, `error`.
+
+Logged events include config load/reload, credential resolution health, capability probe outcomes, GitHub request status/duration, review cycles and reviewer outcomes, publication intents/validation/post/reconciliation, watch confirmations and polling summaries. Secrets, auth headers, payload bodies, reasoning content and raw PR text are never logged; diagnostic fields are redacted and bounded.
 
 ## Failure guide
 
@@ -106,3 +122,4 @@ Add `--dry-run` to record intended GitHub writes as no-ops without making remote
 - `profile_invalid`: use `openai` with `effort` (`low`…`max`) or `opencode-go` with effort omitted.
 - `secret_empty`, `secret_timeout`, `secret_command_failed`, `secret_missing_command`: check the store entry and that the configured command exists; fix then ask the coordinator to re-resolve credentials or restart.
 - `owner_active`: another foreground process owns this workspace; close it or use status-only commands.
+- `capability_unsupported`: no fresh passing capability probe for the active profile; run `node src/main.ts probe` after fixing the provider credential or profile.

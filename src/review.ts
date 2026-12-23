@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { ModelProfile } from "./config.ts";
 import { reviewInstructions, type SkillBundle } from "./skills.ts";
 import { parsePrUrl, type InlineDraft, type PullEvidence } from "./github.ts";
-import type { Provider, JsonSchema } from "./providers.ts";
+import { completeGuarded, type Provider, type JsonSchema } from "./providers.ts";
 import type { Store, CycleRecord, ReviewerReportRecord } from "./store.ts";
 import type { ReviewDraft } from "./publisher.ts";
+import { NOOP_LOGGER, type Logger } from "./log.ts";
 
 export type FindingSeverity = "blocker" | "important" | "medium" | "nice" | "nit";
 
@@ -270,6 +271,7 @@ export interface ReviewRunInput {
   readonly executionEpoch?: string;
   readonly contextEpoch?: string;
   readonly contextRevision?: number;
+  readonly logger?: Logger;
 }
 
 export interface ReviewRunResult {
@@ -289,8 +291,39 @@ export interface ReviewRunResult {
 
 export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunResult> {
   const parsedUrl = parsePrUrl(input.prUrl);
-  const evidence = await input.github.fetchEvidence(parsedUrl.owner, parsedUrl.repo, parsedUrl.number);
   const cycleId = input.cycleId ?? randomUUID();
+  const logger = (input.logger ?? NOOP_LOGGER).child({
+    scope: "review",
+    cycleId,
+  });
+  logger.info("review.started", {
+    repoFullName: parsedUrl.repoFullName,
+    prNumber: parsedUrl.number,
+    profile: input.profile,
+    reviewerCount: input.reviewerCount,
+    watchId: input.watchId,
+    activationId: input.activationId,
+  });
+  let evidence: PullEvidence;
+  try {
+    evidence = await input.github.fetchEvidence(parsedUrl.owner, parsedUrl.repo, parsedUrl.number);
+  } catch (error) {
+    logger.error("review.evidence_failed", {
+      repoFullName: parsedUrl.repoFullName,
+      prNumber: parsedUrl.number,
+      ...(error instanceof Error ? { errorName: error.name } : {}),
+      ...("code" in (error as object) ? { errorCode: String((error as { code?: unknown }).code) } : {}),
+    });
+    throw error;
+  }
+  logger.debug("review.evidence_fetched", {
+    repoFullName: parsedUrl.repoFullName,
+    prNumber: parsedUrl.number,
+    files: evidence.files.length,
+    filesComplete: evidence.filesComplete,
+    discussionComplete: evidence.discussionComplete,
+    comparisonFingerprint: evidence.comparisonFingerprint,
+  });
   const executionEpoch = input.executionEpoch ?? `${cycleId}:exec:1`;
   const contextEpoch = input.contextEpoch ?? `${cycleId}:ctx:1`;
   const contextRevision = input.contextRevision ?? 0;
@@ -334,7 +367,21 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
       jsonSchema: REVIEWER_JSON_SCHEMA,
     };
     const sessionId = `${cycleId}:reviewer:${slot}:${executionEpoch}:${contextEpoch}:${contextRevision}`;
-    const result = await input.provider.complete(request, input.apiKey, sessionId);
+    const result = await completeGuarded(input.provider, request, input.apiKey, sessionId);
+    if (result.kind !== "final") {
+      logger.warn("review.reviewer_failed", {
+        slot,
+        outcome: result.kind,
+        status: "status" in result ? result.status : undefined,
+      });
+    } else {
+      logger.info("review.reviewer_returned", {
+        slot,
+        usageSource: result.usage.source,
+        inputTokens: result.usage.input,
+        outputTokens: result.usage.output,
+      });
+    }
     store.recordModelCall({
       cycleId,
       reviewerSlot: slot,
@@ -379,6 +426,10 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
   }
 
   const reports = store.listReviewerReports(cycleId);
+  logger.info("review.reviewers_completed", {
+    expected: expectedSlots.length,
+    reports: reports.map((report) => ({ slot: report.slot, status: report.status })),
+  });
   const accepted = reports.filter((report) => report.status === "accepted");
   const acceptedSlots = new Set(accepted.map((report) => report.slot));
   const missingSlots = expectedSlots.filter((slot) => !acceptedSlots.has(slot));
@@ -389,6 +440,10 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
       missingSlots,
     });
     const cycle = store.updateCycleResult(cycleId, "unconverged", null, resultJson);
+    logger.warn("review.unconverged", {
+      acceptedSlots: [...acceptedSlots],
+      missingSlots,
+    });
     return { status: "unconverged", cycle, reports, reason: "missing_reviewer_reports" };
   }
 
@@ -411,7 +466,10 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
     jsonSchema: SYNTHESIS_JSON_SCHEMA,
   };
   const synthesisSessionId = `${cycleId}:synthesis:${executionEpoch}:${contextEpoch}:${contextRevision}`;
-  const synthesis = await input.provider.complete(synthesisRequest, input.apiKey, synthesisSessionId);
+  const synthesis = await completeGuarded(input.provider, synthesisRequest, input.apiKey, synthesisSessionId);
+  if (synthesis.kind !== "final") {
+    logger.error("review.synthesis_failed", { outcome: synthesis.kind });
+  }
   store.recordModelCall({
     cycleId,
     profileJson,
@@ -461,6 +519,12 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
     derived.verdict,
     JSON.stringify(result),
   );
+  logger.info("review.frozen", {
+    verdict: derived.verdict,
+    complete: derived.complete,
+    blocking: derived.blocking,
+    inlineComments: result.inlineComments.length,
+  });
   return {
     status: "frozen",
     cycle,

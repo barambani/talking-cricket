@@ -87,3 +87,32 @@ test("cli status prints JSON through shared app and closes it", async () => {
   assert.equal((JSON.parse(ioState.out.join("")) as { ownerSession: string }).ownerSession, "owner");
   assert.equal(await runCli(["unknown-command"], { io: fakeIO().io, createApp: async () => fakeApp }), 2);
 });
+
+test("cli probe command records outcome and maps pass/fail exit codes", async () => {
+  const ioState = fakeIO();
+  let outcome: "passed" | "failed" = "passed";
+  let closed = false;
+  const fakeApp = {
+    async probeProfile() {
+      return { outcome, detail: "probe", profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" }, checkedAt: 1 };
+    },
+    close() {
+      closed = true;
+    },
+  } as unknown as App;
+  const codePass = await runCli(["probe"], {
+    io: ioState.io,
+    createApp: async () => fakeApp,
+  });
+  assert.equal(codePass, 0);
+  assert.equal((JSON.parse(ioState.out.join("")) as { outcome: string }).outcome, "passed");
+  assert.equal(closed, true);
+
+  const failIO = fakeIO();
+  outcome = "failed";
+  const codeFail = await runCli(["probe"], {
+    io: failIO.io,
+    createApp: async () => fakeApp,
+  });
+  assert.equal(codeFail, 4);
+});

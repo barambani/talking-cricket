@@ -3,15 +3,20 @@ import type { PollingConfig } from "./config.ts";
 import {
   externalActivityDigest,
   matchRequestedReviewer,
+  type EvidencePrior,
   type GitHubUser,
+  type OpenPullsResult,
+  type PostedIds,
   type PullEvidence,
   type PullSummary,
   type ReviewerMatch,
+  type StreamPrior,
 } from "./github.ts";
 import type {
   Store,
   WatchActivationRecord,
   WatchRecord,
+  WriteIntentRecord,
 } from "./store.ts";
 
 export type WatchPermittedAction = "comment" | "approve" | "reply" | "resolve_thread";
@@ -174,7 +179,13 @@ export class WatchManager {
     return { watch, activation };
   }
 
-  stopWatch(watchId: string): { readonly watch: WatchRecord; readonly stoppedActivations: number } {
+  stopWatch(
+    watchId: string,
+  ): {
+    readonly watch: WatchRecord;
+    readonly stoppedActivations: number;
+    readonly cancelledPendingWrites: number;
+  } {
     const watch = this.store.getWatch(watchId);
     if (watch === undefined) throw new WatchError("watch_not_found", `watch ${watchId}`);
     let stopped = 0;
@@ -185,7 +196,20 @@ export class WatchManager {
       }
     }
     const updated = this.store.updateWatchState(watchId, "stopped");
-    return { watch: updated, stoppedActivations: stopped };
+    let cancelled = 0;
+    for (const intent of this.store.listWriteIntents()) {
+      if (intent.mode !== "live" || intent.outcome !== "not_dispatched") continue;
+      if (!isPendingWatchIntent(intent, watchId)) continue;
+      this.store.addWriteAttempt(
+        intent.id,
+        1,
+        "failed",
+        JSON.stringify({ reason: "watch_stopped" }),
+      );
+      this.store.updateWriteIntentOutcome(intent.id, "failed");
+      cancelled += 1;
+    }
+    return { watch: updated, stoppedActivations: stopped, cancelledPendingWrites: cancelled };
   }
 
   reconfirmWatch(
@@ -294,8 +318,14 @@ export interface PollGitHub {
   listOpenPulls(
     owner: string,
     repo: string,
-  ): Promise<{ readonly pulls: readonly PullSummary[]; readonly complete: boolean }>;
-  fetchEvidence(owner: string, repo: string, number: number): Promise<PullEvidence>;
+    prior?: StreamPrior<readonly PullSummary[]>,
+  ): Promise<OpenPullsResult>;
+  fetchEvidence(
+    owner: string,
+    repo: string,
+    number: number,
+    prior?: EvidencePrior,
+  ): Promise<PullEvidence>;
   listUserTeams(): Promise<readonly string[]>;
 }
 
@@ -349,12 +379,28 @@ export async function pollOnce(input: PollOnceInput): Promise<PollOnceResult> {
     for (const repoFullName of repos) {
       const [owner, repo] = repoFullName.split("/");
       if (owner === undefined || repo === undefined) continue;
+      const priorRow = input.store.getPrWatermark(activation.id, repoFullName, 0, "open_pulls");
+      const prior = parseOpenPullsPrior(priorRow);
       let open;
       try {
-        open = await input.github.listOpenPulls(owner, repo);
+        open = await input.github.listOpenPulls(owner, repo, prior);
       } catch (error) {
         result.errors.push(`list_open_pulls:${repoFullName}:${errorCode(error)}`);
         continue;
+      }
+      if (!open.notModified) {
+        input.store.upsertPrWatermark({
+          activationId: activation.id,
+          repoFullName,
+          prNumber: 0,
+          stream: "open_pulls",
+          eventId: createHash("sha256").update(JSON.stringify(open.validator)).digest("hex"),
+          digest: createHash("sha256").update(JSON.stringify(open.pulls)).digest("hex"),
+          valueJson: JSON.stringify(open.pulls),
+          validatorJson: JSON.stringify(open.validator),
+          completeness: open.complete ? "complete" : "incomplete",
+          coverageBoundary: open.validator.coverageBoundary,
+        });
       }
       if (!open.complete) result.errors.push(`incomplete_pull_list:${repoFullName}`);
       for (const pull of open.pulls) {
@@ -389,12 +435,16 @@ export async function pollOnce(input: PollOnceInput): Promise<PollOnceResult> {
         result.matched += 1;
         let evidence: PullEvidence;
         try {
-          evidence = await input.github.fetchEvidence(owner, repo, pull.number);
+          const prPrior = parseEvidencePrior(
+            input.store.getPrWatermark(activation.id, repoFullName, pull.number, "pr_activity"),
+          );
+          evidence = await input.github.fetchEvidence(owner, repo, pull.number, prPrior);
         } catch (error) {
           result.errors.push(`fetch_evidence:${repoFullName}#${pull.number}:${errorCode(error)}`);
           continue;
         }
-        const digest = externalActivityDigest(evidence);
+        const postedIds = postedIdsFromIntents(input.store.listWriteIntents());
+        const digest = externalActivityDigest(evidence, postedIds);
         const eventId = createHash("sha256")
           .update(`${activation.id}:${repoFullName}#${pull.number}:${digest}`)
           .digest("hex");
@@ -413,8 +463,17 @@ export async function pollOnce(input: PollOnceInput): Promise<PollOnceResult> {
           stream: "pr_activity",
           eventId,
           digest,
-          valueJson: JSON.stringify({ headSha: evidence.headSha, match: match.reason }),
-          validatorJson: JSON.stringify({}),
+          valueJson: JSON.stringify({
+            headSha: evidence.headSha,
+            match: match.reason,
+            streams: {
+              issueComments: evidence.issueComments,
+              reviewComments: evidence.reviewComments,
+              reviews: evidence.reviews,
+              files: evidence.files,
+            },
+          }),
+          validatorJson: JSON.stringify({ prStreams: evidence.validators ?? {}, openPulls: open.validator }),
           completeness: evidence.filesComplete && evidence.discussionComplete ? "complete" : "incomplete",
           coverageBoundary: `files:${evidence.files.length}:comments:${evidence.issueComments.length + evidence.reviewComments.length + evidence.reviews.length}`,
         });
@@ -435,6 +494,123 @@ export async function pollOnce(input: PollOnceInput): Promise<PollOnceResult> {
     }
   }
   return result;
+}
+
+function isPendingWatchIntent(intent: WriteIntentRecord, watchId: string): boolean {
+  try {
+    const origin = JSON.parse(intent.authorisingOriginJson) as {
+      readonly kind?: string;
+      readonly watchId?: string;
+    };
+    return origin.kind === "watch" && origin.watchId === watchId;
+  } catch {
+    return false;
+  }
+}
+
+function postedIdsFromIntents(intents: readonly WriteIntentRecord[]): PostedIds {
+  const reviews = new Set<string>();
+  const issueComments = new Set<string>();
+  const reviewComments = new Set<string>();
+  for (const intent of intents) {
+    if (intent.outcome !== "posted" || intent.remoteId === null) continue;
+    if (intent.kind === "review_submit_approve" || intent.kind === "review_submit_comment") {
+      reviews.add(intent.remoteId);
+    } else if (intent.kind === "pr_comment") {
+      issueComments.add(intent.remoteId);
+    } else if (intent.kind === "reply_comment") {
+      reviewComments.add(intent.remoteId);
+    }
+  }
+  return { reviews, issueComments, reviewComments };
+}
+
+function parseStreamPrior<T>(
+  validators: Record<string, unknown>,
+  streams: Record<string, unknown>,
+  key: string,
+): StreamPrior<readonly T[]> | undefined {
+  const validator = validators[key];
+  const cached = streams[key];
+  if (typeof validator !== "object" || validator === null || !Array.isArray(cached)) {
+    return undefined;
+  }
+  const record = validator as Record<string, unknown>;
+  if (typeof record.complete !== "boolean") return undefined;
+  return {
+    complete: record.complete,
+    ...(typeof record.etag === "string" ? { etag: record.etag } : {}),
+    ...(typeof record.lastModified === "string" ? { lastModified: record.lastModified } : {}),
+    ...(typeof record.coverageBoundary === "string"
+      ? { coverageBoundary: record.coverageBoundary }
+      : {}),
+    cached: cached as readonly T[],
+  };
+}
+
+function parseEvidencePrior(
+  row: Record<string, unknown> | undefined,
+): EvidencePrior | undefined {
+  if (row === undefined) return undefined;
+  try {
+    const value = JSON.parse(String(row.value_json ?? "null")) as Record<string, unknown> | null;
+    const validator = JSON.parse(String(row.validator_json ?? "null")) as Record<string, unknown> | null;
+    if (value === null || validator === null) return undefined;
+    const streams = value.streams;
+    const prStreams = validator.prStreams;
+    if (
+      typeof streams !== "object" ||
+      streams === null ||
+      typeof prStreams !== "object" ||
+      prStreams === null
+    ) {
+      return undefined;
+    }
+    const streamRecord = streams as Record<string, unknown>;
+    const validatorRecord = prStreams as Record<string, unknown>;
+    const issueComments = parseStreamPrior<never>(
+      validatorRecord,
+      streamRecord,
+      "issueComments",
+    );
+    const reviewComments = parseStreamPrior<never>(
+      validatorRecord,
+      streamRecord,
+      "reviewComments",
+    );
+    const reviews = parseStreamPrior<never>(validatorRecord, streamRecord, "reviews");
+    const files = parseStreamPrior<never>(validatorRecord, streamRecord, "files");
+    return {
+      ...(issueComments === undefined ? {} : { issueComments }),
+      ...(reviewComments === undefined ? {} : { reviewComments }),
+      ...(reviews === undefined ? {} : { reviews }),
+      ...(files === undefined ? {} : { files }),
+    } as EvidencePrior;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseOpenPullsPrior(
+  row: Record<string, unknown> | undefined,
+): StreamPrior<readonly PullSummary[]> | undefined {
+  if (row === undefined) return undefined;
+  try {
+    const cached = JSON.parse(String(row.value_json ?? "null")) as unknown;
+    const validator = JSON.parse(String(row.validator_json ?? "null")) as unknown;
+    if (!Array.isArray(cached) || typeof validator !== "object" || validator === null) return undefined;
+    const record = validator as Record<string, unknown>;
+    if (typeof record.complete !== "boolean") return undefined;
+    return {
+      complete: record.complete,
+      ...(typeof record.etag === "string" ? { etag: record.etag } : {}),
+      ...(typeof record.lastModified === "string" ? { lastModified: record.lastModified } : {}),
+      ...(typeof record.coverageBoundary === "string" ? { coverageBoundary: record.coverageBoundary } : {}),
+      cached: cached as readonly PullSummary[],
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 function errorCode(error: unknown): string {

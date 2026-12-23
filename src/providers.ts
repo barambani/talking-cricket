@@ -1,4 +1,10 @@
 import type { ModelProfile, ProviderId } from "./config.ts";
+import {
+  CapacityError,
+  checkCapacity,
+  compactMessages,
+  type ContextMessage,
+} from "./context.ts";
 
 export type JsonSchema = Record<string, unknown>;
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
@@ -480,6 +486,90 @@ export class FakeProvider implements Provider {
     this.calls.push({ request, apiKey, sessionId });
     return await this.responder(request, apiKey, sessionId);
   }
+}
+
+export async function completeGuarded(
+  provider: Provider,
+  request: ModelRequest,
+  apiKey: string,
+  sessionId: string,
+): Promise<ProviderResult> {
+  const caps = provider.capabilities;
+  const capacityProfile = {
+    contextWindow: caps.contextWindow,
+    maxOutputTokens: caps.maxOutputTokens,
+  };
+  const outputReserve = request.maxOutputTokens ?? caps.maxOutputTokens;
+  let system = request.system;
+  let messages = [...request.messages];
+  const evaluate = () =>
+    checkCapacity({
+      profile: capacityProfile,
+      messages: [
+        { role: "system", content: system },
+        ...messages.map((message) => ({ role: message.role, content: message.content })),
+      ],
+      ...(request.jsonSchema === undefined ? {} : { jsonSchema: request.jsonSchema }),
+      outputReserve,
+    });
+  let check = evaluate();
+  if (!check.admissible && messages.length > 2) {
+    const contextMessages: ContextMessage[] = [
+      { role: "system", content: system },
+      ...messages.map((message) => ({
+        role: message.role,
+        content: message.content,
+        ...(message.reasoningContent === undefined
+          ? {}
+          : { reasoningContent: message.reasoningContent }),
+      })),
+    ];
+    try {
+      const compacted = await compactMessages(
+        contextMessages,
+        async (older) => {
+          const olderText = older.map((message) => `${message.role}: ${message.content}`).join("\n");
+          const sumRequest: ModelRequest = {
+            profile: request.profile,
+            system:
+              "Summarise the older conversation into a concise CP1-CP4 checkpoint covering task/progress, candidate findings, remaining work and operative instructions. Return plain text.",
+            messages: [{ role: "user", content: olderText }],
+            maxOutputTokens: Math.min(2048, outputReserve),
+          };
+          const sumCheck = checkCapacity({
+            profile: capacityProfile,
+            messages: [
+              { role: "system", content: sumRequest.system },
+              { role: "user", content: olderText },
+            ],
+            outputReserve: sumRequest.maxOutputTokens ?? outputReserve,
+          });
+          if (!sumCheck.admissible) throw new CapacityError(sumCheck);
+          const summary = await provider.complete(sumRequest, apiKey, `${sessionId}:compact`);
+          if (summary.kind !== "final" || summary.text.trim().length === 0) {
+            throw new CapacityError(check);
+          }
+          return summary.text;
+        },
+        2,
+      );
+      const checkpoint = compacted[0];
+      if (checkpoint !== undefined) {
+        system = `${system}\n\n${checkpoint.content}`;
+        messages = compacted.slice(1).map((message) => ({
+          role: message.role === "assistant" ? ("assistant" as const) : ("user" as const),
+          content: message.content,
+        }));
+        check = evaluate();
+      }
+    } catch {
+      // Fall through to explicit capacity rejection; never silently truncate.
+    }
+  }
+  if (!check.admissible) {
+    return { kind: "capacity_rejected", message: "capacity_exhausted", usage: emptyUsage() };
+  }
+  return await provider.complete({ ...request, system, messages }, apiKey, sessionId);
 }
 
 export async function probeProvider(

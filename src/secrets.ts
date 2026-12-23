@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import type { Config, CredentialPointer, CredentialRole } from "./config.ts";
+import { errorLogFields, NOOP_LOGGER, type Logger } from "./log.ts";
 
 export const SECRET_LOOKUP_TIMEOUT_MS = 10_000;
 export const SECRET_STDOUT_LIMIT_BYTES = 1024 * 1024;
@@ -48,6 +49,7 @@ export interface SecretResolverOptions {
   readonly runner?: LookupRunner;
   readonly now?: () => number;
   readonly timeoutMs?: number;
+  readonly logger?: Logger;
 }
 
 interface CacheEntry {
@@ -214,11 +216,13 @@ export class SecretResolver {
   private readonly cache = new Map<string, CacheEntry>();
   private readonly failures = new Map<string, FailureEntry>();
   private readonly inFlight = new Map<string, Promise<string>>();
+  private readonly logger: Logger;
 
   constructor(config: Config, options: SecretResolverOptions = {}) {
     this.config = config;
     this.runner = options.runner ?? defaultLookupRunner;
     this.now = options.now ?? Date.now;
+    this.logger = (options.logger ?? NOOP_LOGGER).child({ scope: "secrets" });
   }
 
   updateConfig(config: Config): void {
@@ -231,7 +235,10 @@ export class SecretResolver {
       throw new SecretError("credential_unconfigured", role, "unconfigured", "unconfigured");
     }
     const existing = this.cache.get(pointer.label);
-    if (existing !== undefined) return existing.value;
+    if (existing !== undefined) {
+      this.logger.debug("secret.cache_hit", { role, pointerLabel: pointer.label });
+      return existing.value;
+    }
     const pending = this.inFlight.get(pointer.label);
     if (pending !== undefined) return await pending;
 
@@ -319,6 +326,11 @@ export class SecretResolver {
       resolvedAt: this.now(),
     });
     this.failures.delete(pointer.label);
+    this.logger.info("secret.resolved", {
+      role,
+      pointerLabel: pointer.label,
+      storeName: pointer.storeName,
+    });
     return value;
   }
 
@@ -349,6 +361,12 @@ export class SecretResolver {
       pointerLabel: pointer.label,
       storeName: pointer.storeName,
       failedAt: this.now(),
+    });
+    this.logger.warn("secret.lookup_failed", {
+      role,
+      pointerLabel: pointer.label,
+      storeName: pointer.storeName,
+      errorCode: code,
     });
     throw new SecretError(code, role, pointer.label, pointer.storeName);
   }

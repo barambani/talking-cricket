@@ -14,8 +14,11 @@ import {
   PublisherError,
   buildEvent,
   createPublishConfirmation,
+  createSimpleActionConfirmation,
+  createThreadActionConfirmation,
   publishReview,
   publishSimpleAction,
+  publishThreadAction,
   reconcileIntent,
   validLineNumbers,
   validateInlineAnchors,
@@ -109,6 +112,10 @@ function fakeGithub(initialEvidence: PullEvidence): FakeGitHub {
     async searchMarker() {
       fake.calls.push("searchMarker");
       return fake.markerMatches;
+    },
+    async resolveThread(threadNodeId: string, resolve: boolean) {
+      fake.calls.push(`resolveThread:${threadNodeId}:${resolve}`);
+      return { id: threadNodeId };
     },
   };
   return fake;
@@ -422,5 +429,100 @@ test("simple comment action enforces dry-run and permission, reply requires comm
     }).catch((error: unknown) => error);
     assert.ok(reply instanceof PublisherError);
     assert.equal(reply.code, "invalid_payload");
+  });
+});
+
+
+test("simple comments and thread actions require confirmations and fail stale posts", async () => {
+  await withEnv(async ({ store, cycle, ev }) => {
+    const github = fakeGithub(ev);
+    const confirmation = createSimpleActionConfirmation(store, {
+      cycle,
+      kind: "pr_comment",
+      body: "please check",
+      actingPrincipal: "1:alice",
+      id: "confirm-comment",
+    });
+    const posted = await publishSimpleAction({
+      store,
+      github,
+      cycle,
+      mode: "live",
+      authority: { kind: "supervised", confirmationId: confirmation.id },
+      permittedActions: ["comment"],
+      actingPrincipal: "1:alice",
+      credentialPointer: "p",
+      kind: "pr_comment",
+      body: "please check",
+      intentId: "intent-comment",
+    });
+    assert.equal(posted.intent.outcome, "posted");
+    assert.equal(posted.remoteId, "comment-200");
+    assert.ok(github.calls.includes("createIssueComment"));
+
+    github.evidenceValue = evidence({ headSha: "moved-head" });
+    const staleConfirmation = createSimpleActionConfirmation(store, {
+      cycle,
+      kind: "pr_comment",
+      body: "stale comment",
+      actingPrincipal: "1:alice",
+      id: "confirm-stale-comment",
+    });
+    const stale = await publishSimpleAction({
+      store,
+      github,
+      cycle,
+      mode: "live",
+      authority: { kind: "supervised", confirmationId: staleConfirmation.id },
+      permittedActions: ["comment"],
+      actingPrincipal: "1:alice",
+      credentialPointer: "p",
+      kind: "pr_comment",
+      body: "stale comment",
+      intentId: "intent-stale-comment",
+    });
+    assert.equal(stale.reason, "review_stale_at_post");
+    assert.equal(stale.intent.outcome, "failed");
+
+    github.evidenceValue = ev;
+    const threadConfirmation = createThreadActionConfirmation(store, {
+      cycle,
+      threadNodeId: "thread-1",
+      resolve: true,
+      actingPrincipal: "1:alice",
+      id: "confirm-thread",
+    });
+    const resolved = await publishThreadAction({
+      store,
+      github,
+      cycle,
+      mode: "live",
+      authority: { kind: "supervised", confirmationId: threadConfirmation.id },
+      permittedActions: ["comment", "approve", "reply", "resolve_thread"],
+      actingPrincipal: "1:alice",
+      credentialPointer: "p",
+      threadNodeId: "thread-1",
+      resolve: true,
+      intentId: "intent-thread",
+    });
+    assert.equal(resolved.intent.outcome, "posted");
+    assert.equal(resolved.remoteId, "thread-1");
+    assert.ok(github.calls.includes("resolveThread:thread-1:true"));
+
+    const dryThread = await publishThreadAction({
+      store,
+      github,
+      cycle,
+      mode: "dry_run",
+      authority: { kind: "supervised" },
+      permittedActions: ["resolve_thread"],
+      actingPrincipal: "1:alice",
+      credentialPointer: "p",
+      threadNodeId: "thread-2",
+      resolve: false,
+      intentId: "intent-thread-dry",
+    });
+    assert.equal(dryThread.intent.outcome, "dry_run_noop");
+    assert.equal(github.calls.filter((call) => call.includes("thread-2")).length, 0);
   });
 });

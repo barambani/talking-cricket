@@ -2,6 +2,7 @@ import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { ConfigError, DEFAULT_CONFIG_PATH, loadConfig } from "./config.ts";
 import { App, AppError, type AppOptions } from "./coordinator.ts";
+import { parseLogLevel, type LogLevel } from "./log.ts";
 
 export interface CliIO {
   write(text: string): void;
@@ -44,14 +45,19 @@ Usage:
   node src/main.ts watch-stop <watch-id> [--config <path>] [--dry-run]
   node src/main.ts watch-reconfirm <watch-id> [new_baseline|catch_up] [--config <path>] [--dry-run]
   node src/main.ts poll-once [--config <path>] [--dry-run]
+  node src/main.ts probe [--config <path>]
   node src/main.ts validate-config [--config <path>]
   node src/main.ts --help | --version
 
 Flags:
   --config <path>   Local operator config path (default ${DEFAULT_CONFIG_PATH})
   --dry-run         Record intended GitHub writes as no-ops; fixed for this process lifetime
+  --log-level       debug, info, warn or error (default env TALKING_CRICKET_LOG_LEVEL or info)
   --help            Show this help and exit
   --version         Print version and exit
+
+Logs are structured JSON lines written to talking-cricket.log beside workflow.sqlite
+(default ~/.talking-cricket/agent/talking-cricket.log). Secrets are never logged.
 `;
 
 interface ParsedArgs {
@@ -59,6 +65,7 @@ interface ParsedArgs {
   readonly positionals: readonly string[];
   readonly configPath?: string;
   readonly dryRun: boolean;
+  readonly logLevel?: LogLevel;
   readonly help: boolean;
   readonly version: boolean;
 }
@@ -66,6 +73,7 @@ interface ParsedArgs {
 function parseArgs(argv: readonly string[]): ParsedArgs {
   let configPath: string | undefined;
   let dryRun = false;
+  let logLevel: LogLevel | undefined;
   let help = false;
   let version = false;
   const rest: string[] = [];
@@ -95,6 +103,26 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
       configPath = arg.slice("--config=".length);
       continue;
     }
+    if (arg === "--log-level") {
+      const value = argv[index + 1];
+      if (
+        value === undefined ||
+        !["debug", "info", "warn", "error"].includes(value.trim().toLowerCase())
+      ) {
+        throw new ConfigError([]);
+      }
+      logLevel = parseLogLevel(value);
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("--log-level=")) {
+      const value = arg.slice("--log-level=".length);
+      if (!["debug", "info", "warn", "error"].includes(value.trim().toLowerCase())) {
+        throw new ConfigError([]);
+      }
+      logLevel = parseLogLevel(value);
+      continue;
+    }
     rest.push(arg);
   }
   const command = rest[0] ?? "tui";
@@ -103,6 +131,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
     positionals: rest.slice(1),
     ...(configPath === undefined ? {} : { configPath }),
     dryRun,
+    ...(logLevel === undefined ? {} : { logLevel }),
     help,
     version,
   };
@@ -163,6 +192,7 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
     app = await createApp({
       ...(parsed.configPath === undefined ? {} : { configPath: parsed.configPath }),
       dryRun: parsed.dryRun,
+      ...(parsed.logLevel === undefined ? {} : { logLevel: parsed.logLevel }),
     });
   } catch (error) {
     if (error instanceof AppError && error.code === "owner_active") {
@@ -247,7 +277,7 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
           io.writeError("watch-stop requires a watch id\n");
           return 2;
         }
-        io.write(`${JSON.stringify(app.stopWatch(watchId), null, 2)}\n`);
+        io.write(`${JSON.stringify(await app.stopWatch(watchId), null, 2)}\n`);
         return 0;
       }
       case "watch-reconfirm": {
@@ -257,12 +287,17 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
           return 2;
         }
         const frontier = parsed.positionals[1] === "catch_up" ? "catch_up" : "new_baseline";
-        io.write(`${JSON.stringify(app.reconfirmWatch(watchId, frontier), null, 2)}\n`);
+        io.write(`${JSON.stringify(await app.reconfirmWatch(watchId, frontier), null, 2)}\n`);
         return 0;
       }
       case "poll-once": {
         io.write(`${JSON.stringify(await app.pollOnce(), null, 2)}\n`);
         return 0;
+      }
+      case "probe": {
+        const result = await app.probeProfile();
+        io.write(`${JSON.stringify(result, null, 2)}\n`);
+        return result.outcome === "passed" ? 0 : 4;
       }
       default:
         io.writeError(`unknown command ${parsed.command}; use --help\n`);

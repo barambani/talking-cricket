@@ -2,8 +2,11 @@ import { createHash } from "node:crypto";
 import {
   GitHubRequestGovernor,
   GovernorBlockedError,
+  conditionalRequestAllowed,
+  type ConditionalObservation,
   type RequestPriority,
 } from "./governor.ts";
+import { errorLogFields, NOOP_LOGGER, type Logger } from "./log.ts";
 
 export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
 
@@ -87,6 +90,19 @@ export interface DiscussionItem {
   readonly inReplyToId?: string;
 }
 
+export interface EvidencePrior {
+  readonly files?: StreamPrior<readonly PullFile[]>;
+  readonly issueComments?: StreamPrior<readonly DiscussionItem[]>;
+  readonly reviewComments?: StreamPrior<readonly DiscussionItem[]>;
+  readonly reviews?: StreamPrior<readonly DiscussionItem[]>;
+}
+
+export interface PostedIds {
+  readonly reviews?: ReadonlySet<string>;
+  readonly issueComments?: ReadonlySet<string>;
+  readonly reviewComments?: ReadonlySet<string>;
+}
+
 export interface PullEvidence {
   readonly owner: string;
   readonly repo: string;
@@ -113,6 +129,12 @@ export interface PullEvidence {
   readonly discussionComplete: boolean;
   readonly comparisonFingerprint: string;
   readonly fetchedAt: number;
+  readonly validators?: {
+    readonly issueComments: StreamValidator;
+    readonly reviewComments: StreamValidator;
+    readonly reviews: StreamValidator;
+    readonly files: StreamValidator;
+  };
 }
 
 export interface InlineDraft {
@@ -135,24 +157,60 @@ export interface UpsertObservation {
   readonly coverageBoundary: string;
 }
 
+export interface StreamValidator {
+  readonly complete: boolean;
+  readonly etag?: string;
+  readonly lastModified?: string;
+  readonly coverageBoundary: string;
+}
+
+export type StreamPrior<T> = Omit<StreamValidator, "coverageBoundary"> & {
+  readonly coverageBoundary?: string;
+  readonly cached?: T;
+};
+
+export interface DiscussionStreamResult {
+  readonly items: readonly DiscussionItem[];
+  readonly complete: boolean;
+  readonly notModified: boolean;
+  readonly validator: StreamValidator;
+}
+
+export interface PullFilesResult {
+  readonly files: readonly PullFile[];
+  readonly complete: boolean;
+  readonly notModified: boolean;
+  readonly validator: StreamValidator;
+}
+
+export interface OpenPullsResult {
+  readonly pulls: readonly PullSummary[];
+  readonly complete: boolean;
+  readonly notModified: boolean;
+  readonly validator: StreamValidator;
+}
+
 export class GitHubClient {
   readonly token: string;
   readonly baseUrl: string;
   readonly graphqlUrl: string;
   private readonly fetchImpl: FetchLike;
   private readonly governor: GitHubRequestGovernor;
+  private readonly logger: Logger;
 
   constructor(options: {
     readonly token: string;
     readonly fetchImpl?: FetchLike;
     readonly governor?: GitHubRequestGovernor;
     readonly baseUrl?: string;
+    readonly logger?: Logger;
   }) {
     this.token = options.token;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.governor = options.governor ?? new GitHubRequestGovernor();
     this.baseUrl = options.baseUrl ?? "https://api.github.com";
     this.graphqlUrl = options.baseUrl === undefined ? "https://api.github.com/graphql" : `${options.baseUrl}/graphql`;
+    this.logger = (options.logger ?? NOOP_LOGGER).child({ scope: "github" });
   }
 
   private resourceFor(path: string): string {
@@ -162,7 +220,7 @@ export class GitHubClient {
     return "core";
   }
 
-  private async request(
+  private async requestRaw(
     method: string,
     path: string,
     options: {
@@ -171,8 +229,9 @@ export class GitHubClient {
       readonly resource?: string;
       readonly endpoint?: string;
       readonly absoluteUrl?: string;
+      readonly conditional?: ConditionalObservation;
     } = {},
-  ): Promise<unknown> {
+  ): Promise<{ readonly status: number; readonly headers: Headers; readonly data: unknown; readonly notModified: boolean }> {
     const priority = options.priority ?? (method === "GET" ? "review" : "write");
     const resource = options.resource ?? this.resourceFor(path);
     const endpoint = options.endpoint ?? path;
@@ -193,7 +252,20 @@ export class GitHubClient {
       }
       throw error;
     }
-    const execute = async (): Promise<unknown> => {
+    const conditionalAllowed =
+      options.conditional !== undefined && conditionalRequestAllowed(options.conditional);
+    const conditionalHeaders: Record<string, string> = {};
+    if (conditionalAllowed && options.conditional !== undefined) {
+      if (options.conditional.etag !== undefined && options.conditional.etag.length > 0) {
+        conditionalHeaders["If-None-Match"] = options.conditional.etag;
+      }
+      if (options.conditional.lastModified !== undefined && options.conditional.lastModified.length > 0) {
+        conditionalHeaders["If-Modified-Since"] = options.conditional.lastModified;
+      }
+    }
+    const execute = async (): Promise<{ readonly status: number; readonly headers: Headers; readonly data: unknown; readonly notModified: boolean }> => {
+      const startedAt = Date.now();
+      const logPath = path.split("?")[0] ?? path;
       let response: Response;
       try {
         response = await this.fetchImpl(url, {
@@ -204,14 +276,36 @@ export class GitHubClient {
             "Content-Type": "application/json",
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "talking-cricket",
+            ...conditionalHeaders,
           },
           ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
         });
       } catch {
+        this.logger.warn("github.request_failed", {
+          method,
+          path: logPath,
+          errorCode: "network_unknown",
+          durationMs: Date.now() - startedAt,
+        });
         throw new GitHubError("network_unknown", "GitHub request failed before a response");
       }
+      this.logger.debug("github.request", {
+        method,
+        path: logPath,
+        status: response.status,
+        durationMs: Date.now() - startedAt,
+      });
       this.governor.observeHeaders(governorRequest, response.headers);
+      if (response.status === 304) {
+        return { status: 304, headers: response.headers, data: null, notModified: true };
+      }
       if (!response.ok) {
+        this.logger.warn("github.request_failed", {
+          method,
+          path: logPath,
+          status: response.status,
+          durationMs: Date.now() - startedAt,
+        });
         const retryAfterText = response.headers.get("retry-after");
         const retryAfter =
           retryAfterText !== null && Number.isFinite(Number(retryAfterText))
@@ -245,19 +339,43 @@ export class GitHubClient {
           status: response.status,
         });
       }
-      if (response.status === 204) return null;
+      if (response.status === 204) {
+        return { status: 204, headers: response.headers, data: null, notModified: false };
+      }
       const text = await response.text();
-      if (text.trim().length === 0) return null;
+      if (text.trim().length === 0) {
+        return { status: response.status, headers: response.headers, data: null, notModified: false };
+      }
       try {
-        return JSON.parse(text) as unknown;
+        return {
+          status: response.status,
+          headers: response.headers,
+          data: JSON.parse(text) as unknown,
+          notModified: false,
+        };
       } catch {
         throw new GitHubError("network_unknown", "GitHub returned invalid JSON");
       }
     };
     if (method === "GET") {
-      return await this.governor.singleFlight(`${method}:${url}`, execute);
+      const key = `${method}:${url}:${conditionalHeaders["If-None-Match"] ?? ""}:${conditionalHeaders["If-Modified-Since"] ?? ""}`;
+      return await this.governor.singleFlight(key, execute);
     }
     return await execute();
+  }
+
+  private async request(
+    method: string,
+    path: string,
+    options: {
+      readonly body?: unknown;
+      readonly priority?: RequestPriority;
+      readonly resource?: string;
+      readonly endpoint?: string;
+      readonly absoluteUrl?: string;
+    } = {},
+  ): Promise<unknown> {
+    return (await this.requestRaw(method, path, options)).data;
   }
 
   async getAuthenticatedUser(): Promise<GitHubUser> {
@@ -274,24 +392,45 @@ export class GitHubClient {
     return asRecord(await this.request("GET", `/repos/${owner}/${repo}/pulls/${number}`));
   }
 
-  async listOpenPulls(owner: string, repo: string): Promise<{ readonly pulls: readonly PullSummary[]; readonly complete: boolean }> {
+  async listOpenPulls(
+    owner: string,
+    repo: string,
+    prior?: StreamPrior<readonly PullSummary[]>,
+  ): Promise<OpenPullsResult> {
+    const path = `/repos/${owner}/${repo}/pulls?state=open&per_page=100&page=1`;
+    const conditional = priorConditional(prior);
+    const first = await this.requestRaw("GET", path, { priority: "poll", ...(conditional === undefined ? {} : { conditional }) });
+    if (first.notModified && prior?.cached !== undefined) {
+      return {
+        pulls: prior.cached,
+        complete: true,
+        notModified: true,
+        validator: reusedValidator(prior),
+      };
+    }
     const pulls: PullSummary[] = [];
     let complete = true;
+    let pageData = Array.isArray(first.data) ? first.data : [];
     for (let page = 1; page <= 30; page += 1) {
-      const data = await this.request(
-        "GET",
-        `/repos/${owner}/${repo}/pulls?state=open&per_page=100&page=${page}`,
-        { priority: "poll" },
-      );
-      if (!Array.isArray(data)) break;
-      for (const item of data) {
+      if (page > 1) {
+        const data = await this.request("GET", `/repos/${owner}/${repo}/pulls?state=open&per_page=100&page=${page}`, {
+          priority: "poll",
+        });
+        pageData = Array.isArray(data) ? data : [];
+      }
+      for (const item of pageData) {
         if (typeof item !== "object" || item === null) continue;
         pulls.push(pullSummaryFromRecord(owner, repo, item as Record<string, unknown>));
       }
-      if (data.length < 100) break;
+      if (pageData.length < 100) break;
       if (page === 30) complete = false;
     }
-    return { pulls, complete };
+    return {
+      pulls,
+      complete,
+      notModified: false,
+      validator: validatorFromHeaders(first.headers, complete, `pulls:${pulls.length}`),
+    };
   }
 
   async listPullFiles(
@@ -299,17 +438,30 @@ export class GitHubClient {
     repo: string,
     number: number,
     priority: RequestPriority = "review",
-  ): Promise<{ readonly files: readonly PullFile[]; readonly complete: boolean }> {
+    prior?: StreamPrior<readonly PullFile[]>,
+  ): Promise<PullFilesResult> {
+    const path = `/repos/${owner}/${repo}/pulls/${number}/files?per_page=100&page=1`;
+    const conditional = priorConditional(prior);
+    const first = await this.requestRaw("GET", path, { priority, ...(conditional === undefined ? {} : { conditional }) });
+    if (first.notModified && prior?.cached !== undefined) {
+      return {
+        files: prior.cached,
+        complete: true,
+        notModified: true,
+        validator: reusedValidator(prior),
+      };
+    }
     const files: PullFile[] = [];
     let complete = true;
+    let pageData = Array.isArray(first.data) ? first.data : [];
     for (let page = 1; page <= 30; page += 1) {
-      const data = await this.request(
-        "GET",
-        `/repos/${owner}/${repo}/pulls/${number}/files?per_page=100&page=${page}`,
-        { priority },
-      );
-      if (!Array.isArray(data)) break;
-      for (const item of data) {
+      if (page > 1) {
+        const data = await this.request("GET", `/repos/${owner}/${repo}/pulls/${number}/files?per_page=100&page=${page}`, {
+          priority,
+        });
+        pageData = Array.isArray(data) ? data : [];
+      }
+      for (const item of pageData) {
         if (typeof item !== "object" || item === null) continue;
         const record = item as Record<string, unknown>;
         files.push({
@@ -321,13 +473,18 @@ export class GitHubClient {
           ...(typeof record.patch === "string" ? { patch: record.patch } : {}),
         });
       }
-      if (data.length < 100) break;
+      if (pageData.length < 100) break;
       if (files.length >= 3000 || page === 30) {
         complete = false;
         break;
       }
     }
-    return { files, complete };
+    return {
+      files,
+      complete,
+      notModified: false,
+      validator: validatorFromHeaders(first.headers, complete, `files:${files.length}`),
+    };
   }
 
   async listIssueComments(
@@ -335,11 +492,12 @@ export class GitHubClient {
     repo: string,
     number: number,
     priority: RequestPriority = "review",
-  ): Promise<{ readonly items: readonly DiscussionItem[]; readonly complete: boolean }> {
+    prior?: StreamPrior<readonly DiscussionItem[]>,
+  ): Promise<DiscussionStreamResult> {
     return await this.paginatedDiscussion(
       `/repos/${owner}/${repo}/issues/${number}/comments`,
       priority,
-      "issue_comment",
+      prior,
     );
   }
 
@@ -348,11 +506,12 @@ export class GitHubClient {
     repo: string,
     number: number,
     priority: RequestPriority = "review",
-  ): Promise<{ readonly items: readonly DiscussionItem[]; readonly complete: boolean }> {
+    prior?: StreamPrior<readonly DiscussionItem[]>,
+  ): Promise<DiscussionStreamResult> {
     return await this.paginatedDiscussion(
       `/repos/${owner}/${repo}/pulls/${number}/comments`,
       priority,
-      "review_comment",
+      prior,
     );
   }
 
@@ -361,26 +520,40 @@ export class GitHubClient {
     repo: string,
     number: number,
     priority: RequestPriority = "review",
-  ): Promise<{ readonly items: readonly DiscussionItem[]; readonly complete: boolean }> {
+    prior?: StreamPrior<readonly DiscussionItem[]>,
+  ): Promise<DiscussionStreamResult> {
     return await this.paginatedDiscussion(
       `/repos/${owner}/${repo}/pulls/${number}/reviews`,
       priority,
-      "review",
+      prior,
     );
   }
 
   private async paginatedDiscussion(
     path: string,
     priority: RequestPriority,
-    _kind: string,
-  ): Promise<{ readonly items: readonly DiscussionItem[]; readonly complete: boolean }> {
+    prior?: StreamPrior<readonly DiscussionItem[]>,
+  ): Promise<DiscussionStreamResult> {
+    const firstPath = `${path}?per_page=100&page=1`;
+    const conditional = priorConditional(prior);
+    const first = await this.requestRaw("GET", firstPath, { priority, ...(conditional === undefined ? {} : { conditional }) });
+    if (first.notModified && prior?.cached !== undefined) {
+      return {
+        items: prior.cached,
+        complete: true,
+        notModified: true,
+        validator: reusedValidator(prior),
+      };
+    }
     const items: DiscussionItem[] = [];
     let complete = true;
+    let pageData = Array.isArray(first.data) ? first.data : [];
     for (let page = 1; page <= 30; page += 1) {
-      const separator = path.includes("?") ? "&" : "?";
-      const data = await this.request("GET", `${path}${separator}per_page=100&page=${page}`, { priority });
-      if (!Array.isArray(data)) break;
-      for (const item of data) {
+      if (page > 1) {
+        const data = await this.request("GET", `${path}?per_page=100&page=${page}`, { priority });
+        pageData = Array.isArray(data) ? data : [];
+      }
+      for (const item of pageData) {
         if (typeof item !== "object" || item === null) continue;
         const record = item as Record<string, unknown>;
         const user = asRecordOrEmpty(record.user);
@@ -395,10 +568,18 @@ export class GitHubClient {
             : { inReplyToId: String(record.in_reply_to_id) }),
         });
       }
-      if (data.length < 100) break;
-      if (page === 30) complete = false;
+      if (pageData.length < 100) break;
+      if (page === 30) {
+        complete = false;
+        break;
+      }
     }
-    return { items, complete };
+    return {
+      items,
+      complete,
+      notModified: false,
+      validator: validatorFromHeaders(first.headers, complete, `discussion:${items.length}`),
+    };
   }
 
   async getContent(repoFullName: string, path: string, ref: string): Promise<string> {
@@ -494,16 +675,24 @@ export class GitHubClient {
     return { id: String(data.id ?? "") };
   }
 
-  async resolveThread(threadNodeId: string, resolve: boolean): Promise<void> {
+  async resolveThread(threadNodeId: string, resolve: boolean): Promise<{ readonly id: string }> {
     const mutation = resolve
       ? "mutation($threadId:ID!){resolveReviewThread(input:{threadId:$threadId}){thread{id}}}"
       : "mutation($threadId:ID!){unresolveReviewThread(input:{threadId:$threadId}){thread{id}}}";
-    await this.request("POST", "", {
-      resource: "graphql",
-      endpoint: "/graphql",
-      absoluteUrl: this.graphqlUrl,
-      body: { query: mutation, variables: { threadId: threadNodeId } },
-    });
+    const data = asRecord(
+      await this.request("POST", "", {
+        resource: "graphql",
+        endpoint: "/graphql",
+        absoluteUrl: this.graphqlUrl,
+        body: { query: mutation, variables: { threadId: threadNodeId } },
+      }),
+    );
+    const result = asRecord(asRecord(asRecord(asRecord(data.data).resolveReviewThread).thread));
+    const id =
+      typeof result.id === "string" && result.id.length > 0
+        ? result.id
+        : threadNodeId;
+    return { id };
   }
 
   async searchMarker(
@@ -532,9 +721,50 @@ export class GitHubClient {
     return matches;
   }
 
-  async fetchEvidence(owner: string, repo: string, number: number): Promise<PullEvidence> {
-    return await fetchEvidence(this, owner, repo, number);
+  async fetchEvidence(
+    owner: string,
+    repo: string,
+    number: number,
+    prior?: EvidencePrior,
+  ): Promise<PullEvidence> {
+    return await fetchEvidence(this, owner, repo, number, prior);
   }
+}
+
+function priorConditional<T>(
+  prior: StreamPrior<T> | undefined,
+): ConditionalObservation | undefined {
+  if (prior === undefined || !prior.complete || prior.cached === undefined) return undefined;
+  return {
+    complete: prior.complete,
+    ...(prior.etag === undefined ? {} : { etag: prior.etag }),
+    ...(prior.lastModified === undefined ? {} : { lastModified: prior.lastModified }),
+    ...(prior.coverageBoundary === undefined ? {} : { coverageBoundary: prior.coverageBoundary }),
+  };
+}
+
+function reusedValidator<T>(prior: StreamPrior<T>): StreamValidator {
+  return {
+    complete: true,
+    ...(prior.etag === undefined ? {} : { etag: prior.etag }),
+    ...(prior.lastModified === undefined ? {} : { lastModified: prior.lastModified }),
+    coverageBoundary: prior.coverageBoundary ?? "cached",
+  };
+}
+
+function validatorFromHeaders(
+  headers: Headers,
+  complete: boolean,
+  coverageBoundary: string,
+): StreamValidator {
+  const etag = headers.get("etag");
+  const lastModified = headers.get("last-modified");
+  return {
+    complete,
+    ...(etag !== null && etag.length > 0 ? { etag } : {}),
+    ...(lastModified !== null && lastModified.length > 0 ? { lastModified } : {}),
+    coverageBoundary,
+  };
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -643,13 +873,14 @@ export async function fetchEvidence(
   owner: string,
   repo: string,
   number: number,
+  prior?: EvidencePrior,
 ): Promise<PullEvidence> {
   const pull = await client.getPull(owner, repo, number);
   const summary = pullSummaryFromRecord(owner, repo, pull);
-  const fileResult = await client.listPullFiles(owner, repo, number);
-  const issueComments = await client.listIssueComments(owner, repo, number);
-  const reviewComments = await client.listReviewComments(owner, repo, number);
-  const reviews = await client.listReviews(owner, repo, number);
+  const fileResult = await client.listPullFiles(owner, repo, number, "review", prior?.files);
+  const issueComments = await client.listIssueComments(owner, repo, number, "review", prior?.issueComments);
+  const reviewComments = await client.listReviewComments(owner, repo, number, "review", prior?.reviewComments);
+  const reviews = await client.listReviews(owner, repo, number, "review", prior?.reviews);
   const discussionComplete =
     issueComments.complete && reviewComments.complete && reviews.complete;
   return {
@@ -682,6 +913,12 @@ export async function fetchEvidence(
       files: fileResult.files,
     }),
     fetchedAt: Date.now(),
+    validators: {
+      issueComments: issueComments.validator,
+      reviewComments: reviewComments.validator,
+      reviews: reviews.validator,
+      files: fileResult.validator,
+    },
   };
 }
 
@@ -716,12 +953,27 @@ export function matchRequestedReviewer(input: {
   return { state: "not_matched", reason: "team_not_member" };
 }
 
-export function externalActivityDigest(evidence: PullEvidence): string {
+export function externalActivityDigest(
+  evidence: PullEvidence,
+  posted?: PostedIds,
+): string {
   const externalItems = [
-    ...evidence.issueComments,
-    ...evidence.reviewComments,
-    ...evidence.reviews,
-  ].filter((item) => !item.body.includes("<!-- talking-cricket-intent:"));
+    ...evidence.issueComments.filter(
+      (item) =>
+        !(posted?.issueComments?.has(item.id) ?? false) &&
+        !item.body.includes("<!-- talking-cricket-intent:"),
+    ),
+    ...evidence.reviewComments.filter(
+      (item) =>
+        !(posted?.reviewComments?.has(item.id) ?? false) &&
+        !item.body.includes("<!-- talking-cricket-intent:"),
+    ),
+    ...evidence.reviews.filter(
+      (item) =>
+        !(posted?.reviews?.has(item.id) ?? false) &&
+        !item.body.includes("<!-- talking-cricket-intent:"),
+    ),
+  ];
   const canonical = {
     headSha: evidence.headSha,
     baseSha: evidence.baseSha,

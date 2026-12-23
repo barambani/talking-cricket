@@ -9,26 +9,43 @@ import {
   type ModelProfile,
 } from "./config.ts";
 import { SecretResolver } from "./secrets.ts";
-import { Store } from "./store.ts";
+import { Store, type ConfirmationKind } from "./store.ts";
 import {
   GitHubClient,
+  GitHubError,
   type PullEvidence,
   type PullSummary,
 } from "./github.ts";
 import {
+  completeGuarded,
   createProvider,
+  probeProvider,
+  capabilitiesFor,
   type JsonSchema,
   type Provider,
 } from "./providers.ts";
 import {
   createPublishConfirmation,
+  createSimpleActionConfirmation,
+  createThreadActionConfirmation,
+  payloadDigest,
   publishReview,
+  publishSimpleAction as publishSimpleActionCall,
+  publishThreadAction as publishThreadActionCall,
   reconcileIntent,
+  stableStringify,
   type PublishAuthority,
   type PublisherGitHub,
   type ReviewDraft,
 } from "./publisher.ts";
 import { runReviewCycle, type ReviewRunResult } from "./review.ts";
+import {
+  createLogger,
+  errorLogFields,
+  logLevelFromEnv,
+  type Logger,
+  type LogLevel,
+} from "./log.ts";
 import { loadSkillBundle, type SkillBundle } from "./skills.ts";
 import {
   WatchManager,
@@ -46,7 +63,12 @@ export type AppErrorCode =
   | "principal_changed"
   | "credential_unresolved"
   | "review_not_frozen"
+  | "capability_unsupported"
   | "app_invalid";
+
+export const HARNESS_VERSION = "0.1.0";
+export const PROBE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+export const ALL_REVIEW_ACTIONS = ["comment", "approve", "reply", "resolve_thread"] as const;
 
 export class AppError extends Error {
   readonly code: AppErrorCode;
@@ -68,6 +90,9 @@ export interface AppOptions {
   readonly fetchImpl?: typeof fetch;
   readonly skillRoot?: string;
   readonly now?: () => number;
+  readonly logger?: Logger;
+  readonly logLevel?: LogLevel;
+  readonly logPath?: string;
 }
 
 export interface PendingPublish {
@@ -82,11 +107,33 @@ export interface PendingPublish {
   readonly cycle: NonNullable<ReturnType<Store["getCycle"]>>;
 }
 
+export interface PendingSimpleAction {
+  readonly cycle: NonNullable<ReturnType<Store["getCycle"]>>;
+  readonly kind: "pr_comment" | "reply_comment";
+  readonly body: string;
+  readonly commentId?: string;
+  readonly confirmationId: string;
+  readonly actingPrincipal: string;
+  readonly credentialPointer: string;
+  readonly permittedActions: readonly string[];
+}
+
+export interface PendingThreadAction {
+  readonly cycle: NonNullable<ReturnType<Store["getCycle"]>>;
+  readonly threadNodeId: string;
+  readonly resolve: boolean;
+  readonly confirmationId: string;
+  readonly actingPrincipal: string;
+  readonly credentialPointer: string;
+  readonly permittedActions: readonly string[];
+}
+
 export interface AppStatus {
   readonly ownerSession: string;
   readonly configGeneration: number;
   readonly modelProfile: ModelProfile;
   readonly dryRun: boolean;
+  readonly logPath?: string;
   readonly credentialStatus: readonly unknown[];
   readonly watches: readonly unknown[];
   readonly activations: readonly unknown[];
@@ -101,6 +148,8 @@ export class App {
   readonly resolver: SecretResolver;
   readonly ownerSession: string;
   readonly now: () => number;
+  readonly logger: Logger;
+  private readonly logPath: string | undefined;
   private config: Config;
   private readonly providerFactory: (profile: ModelProfile, config: Config) => Provider;
   private readonly githubFactory: (token: string, config: Config) => GitHubClient & PollGitHub;
@@ -117,6 +166,8 @@ export class App {
     readonly resolver: SecretResolver;
     readonly ownerSession: string;
     readonly skillRoot: string;
+    readonly logger: Logger;
+    readonly logPath: string | undefined;
   }) {
     this.configPath = input.config.sourcePath;
     this.dryRun = input.options.dryRun ?? false;
@@ -125,6 +176,8 @@ export class App {
     this.ownerSession = input.ownerSession;
     this.config = input.config;
     this.now = input.options.now ?? Date.now;
+    this.logger = input.logger.child({ scope: "app", ownerSession: input.ownerSession });
+    this.logPath = input.logPath;
     this.providerFactory =
       input.options.providerFactory ??
       ((profile) => createProvider(profile, input.options.fetchImpl));
@@ -134,32 +187,78 @@ export class App {
         new GitHubClient({
           token,
           ...(input.options.fetchImpl === undefined ? {} : { fetchImpl: input.options.fetchImpl }),
+          logger: input.logger,
         }) as GitHubClient & PollGitHub);
     this.skillRoot = input.skillRoot;
   }
 
   static async create(options: AppOptions = {}): Promise<App> {
     const configPath = options.configPath ?? DEFAULT_CONFIG_PATH;
-    const config = await loadConfig(configPath, 1);
-    const storePath = options.storePath ?? join(dirname(loadConfigPathForStore(configPath)), "workflow.sqlite");
+    const storePath =
+      options.storePath ?? join(dirname(loadConfigPathForStore(configPath)), "workflow.sqlite");
+    const logPath =
+      options.logPath ?? (options.logger === undefined ? join(dirname(storePath), "talking-cricket.log") : undefined);
+    const logger =
+      options.logger ??
+      createLogger({
+        level: options.logLevel ?? logLevelFromEnv(),
+        ...(logPath === undefined ? {} : { filePath: logPath }),
+      });
+    logger.info("app.starting", {
+      configPath,
+      storePath,
+      logPath,
+      dryRun: options.dryRun ?? false,
+    });
+    let config: Config;
+    try {
+      config = await loadConfig(configPath, 1);
+    } catch (error) {
+      logger.error("config.load_failed", {
+        configPath,
+        ...errorLogFields(error),
+        ...(error instanceof Error && "diagnostics" in error
+          ? {
+              diagnostics: (error as { diagnostics?: readonly { code: string; fieldPath: string }[] }).diagnostics?.map(
+                (diagnostic) => ({ code: diagnostic.code, fieldPath: diagnostic.fieldPath }),
+              ),
+            }
+          : {}),
+      });
+      throw error;
+    }
     const store = new Store(storePath);
     try {
       const lease = store.acquireOwnerLease(randomUUID(), process.pid);
-      store.markActiveActivationsInterrupted();
-      const resolver = options.secretResolver ?? new SecretResolver(config, {
-        ...(options.now === undefined ? {} : { now: options.now }),
-      });
+      const interrupted = store.markActiveActivationsInterrupted();
+      const resolver =
+        options.secretResolver ??
+        new SecretResolver(config, {
+          ...(options.now === undefined ? {} : { now: options.now }),
+          logger,
+        });
       const root = options.skillRoot ?? process.cwd();
-      return new App({
+      const app = new App({
         options,
         config,
         store,
         resolver,
         ownerSession: lease.ownerToken,
         skillRoot: root,
+        logger,
+        logPath,
       });
+      logger.info("app.started", {
+        configGeneration: config.generation,
+        modelProfile: config.modelProfile,
+        reviewerCount: config.reviewerCount,
+        interruptedActivations: interrupted,
+        dryRun: options.dryRun ?? false,
+      });
+      return app;
     } catch (error) {
       store.close();
+      logger.error("app.start_failed", { ...errorLogFields(error) });
       if (error instanceof Error && error.name === "StoreError" && "code" in error) {
         const code = (error as { code: string }).code;
         if (code === "owner_active") {
@@ -177,6 +276,7 @@ export class App {
       // Lease may already be gone; closing the DB is still required.
     }
     this.store.close();
+    this.logger.debug("app.closed");
   }
 
   get currentConfig(): Config {
@@ -188,6 +288,88 @@ export class App {
       this.skillBundle = await loadSkillBundle(this.skillRoot);
     }
     return this.skillBundle;
+  }
+
+  private async resolveModelKey(): Promise<string> {
+    try {
+      return await this.resolver.resolve(this.config.modelProfile.provider);
+    } catch (error) {
+      throw new AppError(
+        "credential_unresolved",
+        error instanceof Error ? error.message : "provider credential unresolved",
+      );
+    }
+  }
+
+  private ensureCapabilityProbe(): void {
+    const caps = capabilitiesFor(this.config.modelProfile);
+    const probe = this.store.getLatestCapabilityProbe(
+      caps.provider,
+      caps.apiFamily,
+      caps.endpoint,
+      caps.model,
+      caps.effort,
+      caps.adapterContractVersion,
+    );
+    const now = this.now();
+    const age = probe === undefined ? null : now - probe.checkedAt;
+    if (
+      probe === undefined ||
+      probe.outcome !== "passed" ||
+      probe.capabilitiesJson !== JSON.stringify(caps) ||
+      age === null ||
+      age > PROBE_MAX_AGE_MS
+    ) {
+      throw new AppError(
+        "capability_unsupported",
+        `no fresh passing capability probe for ${caps.provider}/${caps.model}; run the probe command first`,
+      );
+    }
+  }
+
+  async probeProfile(): Promise<{
+    readonly outcome: "passed" | "failed";
+    readonly detail: string;
+    readonly profile: ModelProfile;
+    readonly checkedAt: number;
+  }> {
+    const providerKey = await this.resolveModelKey();
+    const provider = this.providerFactory(this.config.modelProfile, this.config);
+    const caps = provider.capabilities;
+    const result = await probeProvider(provider, providerKey, `capability-probe:${randomUUID()}`);
+    const checkedAt = this.now();
+    this.store.recordCapabilityProbe({
+      id: randomUUID(),
+      provider: caps.provider,
+      apiFamily: caps.apiFamily,
+      endpoint: caps.endpoint,
+      model: caps.model,
+      effort: caps.effort,
+      adapterContractVersion: caps.adapterContractVersion,
+      capabilitiesJson: JSON.stringify(caps),
+      outcome: result.outcome,
+      checkedAt,
+      harnessVersion: HARNESS_VERSION,
+    });
+    if (result.outcome === "passed") {
+      this.logger.info("probe.passed", {
+        profile: this.config.modelProfile,
+        checkedAt,
+        capabilities: caps.adapterContractVersion,
+      });
+    } else {
+      this.logger.error("probe.failed", {
+        profile: this.config.modelProfile,
+        detail: result.detail,
+        checkedAt,
+      });
+    }
+    return {
+      outcome: result.outcome,
+      detail: result.detail,
+      profile: this.config.modelProfile,
+      checkedAt,
+    };
   }
 
   private async github(): Promise<GitHubClient & PollGitHub> {
@@ -206,20 +388,49 @@ export class App {
     return client;
   }
 
+  private handleAuthFailure(): void {
+    const pointerLabel = this.config.credentials.github?.label ?? "github";
+    const binding = this.store.getCredentialBinding(pointerLabel, "github");
+    if (binding !== undefined) {
+      this.store.setCredentialBindingState(pointerLabel, "github", "invalid");
+    }
+    this.resolver.invalidate("github");
+    this.store.invalidatePendingConfirmations();
+    this.store.markActiveActivationsInterrupted();
+    this.logger.warn("github.auth_failed", { pointerLabel, action: "credential_invalidated" });
+  }
+
   private async verifyGithubPrincipal(): Promise<{ readonly principal: string; readonly login: string }> {
+    const pointerLabel = this.config.credentials.github?.label ?? "github";
+    const binding = this.store.getCredentialBinding(pointerLabel, "github");
+    if (binding !== undefined && binding.state === "invalid") {
+      throw new AppError(
+        "credential_unresolved",
+        `credential binding ${pointerLabel} is invalid; explicit rebind required`,
+      );
+    }
     const client = await this.github();
     let user;
     try {
       user = await client.getAuthenticatedUser();
     } catch (error) {
+      if (error instanceof GitHubError && error.code === "unauthenticated") {
+        this.handleAuthFailure();
+      }
       throw new AppError(
         "credential_unresolved",
         error instanceof Error ? error.message : "GitHub authentication failed",
       );
     }
-    const pointerLabel = this.config.credentials.github?.label ?? "github";
-    const binding = this.store.getCredentialBinding(pointerLabel, "github");
     if (binding !== undefined && binding.principal !== user.principal) {
+      this.store.setCredentialBindingState(pointerLabel, "github", "invalid");
+      this.store.invalidatePendingConfirmations();
+      this.store.markActiveActivationsInterrupted();
+      this.logger.warn("github.principal_changed", {
+        pointerLabel,
+        expectedPrincipal: binding.principal,
+        actualPrincipal: user.principal,
+      });
       throw new AppError(
         "principal_changed",
         `credential pointer ${pointerLabel} now resolves to ${user.principal}, expected ${binding.principal}; explicit rebind required`,
@@ -235,6 +446,7 @@ export class App {
       });
     }
     this.githubPrincipal = user.principal;
+    this.logger.debug("github.principal_verified", { principal: user.principal });
     return { principal: user.principal, login: user.login };
   }
 
@@ -252,6 +464,7 @@ export class App {
     this.store.invalidatePendingConfirmations();
     this.store.markActiveActivationsInterrupted();
     this.resolver.invalidate("github");
+    this.logger.info("github.credential_rebound", { pointerLabel, principal: user.principal });
     return { principal: user.principal };
   }
 
@@ -260,6 +473,19 @@ export class App {
     if (result.status === "ok") {
       this.config = result.config;
       this.resolver.updateConfig(result.config);
+      this.logger.info("config.reloaded", {
+        previousGeneration: result.previousGeneration,
+        activeGeneration: result.activeGeneration,
+        changed: result.diff,
+      });
+    } else {
+      this.logger.warn("config.reload_rejected", {
+        activeGeneration: result.activeGeneration,
+        diagnostics: result.diagnostics.map((diagnostic) => ({
+          code: diagnostic.code,
+          fieldPath: diagnostic.fieldPath,
+        })),
+      });
     }
     return result;
   }
@@ -270,6 +496,7 @@ export class App {
       configGeneration: this.config.generation,
       modelProfile: this.config.modelProfile,
       dryRun: this.dryRun,
+      ...(this.logPath === undefined ? {} : { logPath: this.logPath }),
       credentialStatus: this.resolver.status(),
       watches: this.store.listWatches().map((watch) => ({
         id: watch.id,
@@ -310,62 +537,346 @@ export class App {
     });
   }
 
-  confirmWatchProposal(proposal: WatchProposal): unknown {
-    return new WatchManager(this.store).confirmProposal(proposal, {
+  private watchCreateSubject(proposal: WatchProposal): unknown {
+    return {
+      kind: "watch_create",
+      proposal: {
+        id: proposal.id,
+        version: proposal.version,
+        repos: proposal.repos,
+        predicate: proposal.predicate,
+        permittedActions: proposal.permittedActions,
+        provenanceText: proposal.provenanceText,
+        confirmationText: proposal.confirmationText,
+      },
+    };
+  }
+
+  private async createWatchConfirmation(
+    kind: ConfirmationKind,
+    subject: unknown,
+    scope: unknown,
+  ): Promise<{ readonly confirmationId: string; readonly actingPrincipal: string }> {
+    const user = await this.verifyGithubPrincipal();
+    const id = randomUUID();
+    const subjectJson = stableStringify(subject);
+    this.store.createConfirmation({
+      id,
+      kind,
+      subjectJson,
+      version: 1,
+      payloadDigest: payloadDigest(subject),
+      pinDigest: "watch",
+      scopeJson: stableStringify(scope),
+      actingPrincipal: user.principal,
+    });
+    this.logger.info("watch.confirmation_pending", { kind, confirmationId: id });
+    return { confirmationId: id, actingPrincipal: user.principal };
+  }
+
+  private consumeWatchConfirmation(
+    confirmationId: string,
+    kind: ConfirmationKind,
+    subject: unknown,
+  ): void {
+    const confirmation = this.store.getConfirmation(confirmationId);
+    const expectedDigest = payloadDigest(subject);
+    if (
+      confirmation === undefined ||
+      confirmation.status !== "pending" ||
+      confirmation.kind !== kind ||
+      confirmation.subjectJson !== stableStringify(subject) ||
+      confirmation.payloadDigest !== expectedDigest
+    ) {
+      throw new AppError("app_invalid", "watch confirmation is missing, stale or mismatched");
+    }
+    if (!this.store.consumeConfirmation(confirmationId)) {
+      throw new AppError("app_invalid", "watch confirmation was already consumed");
+    }
+  }
+
+  async prepareWatchCreate(
+    proposal: WatchProposal,
+  ): Promise<{ readonly confirmationId: string; readonly actingPrincipal: string }> {
+    return await this.createWatchConfirmation(
+      "watch_create",
+      this.watchCreateSubject(proposal),
+      { repos: proposal.repos, permittedActions: proposal.permittedActions },
+    );
+  }
+
+  async prepareWatchStop(
+    watchId: string,
+  ): Promise<{ readonly confirmationId: string; readonly actingPrincipal: string }> {
+    const watch = this.store.getWatch(watchId);
+    if (watch === undefined) throw new AppError("app_invalid", `watch ${watchId} not found`);
+    return await this.createWatchConfirmation(
+      "watch_stop",
+      { kind: "watch_stop", watchId, version: watch.version },
+      { watchId },
+    );
+  }
+
+  async prepareWatchReconfirm(
+    watchId: string,
+    frontierChoice: "new_baseline" | "catch_up",
+  ): Promise<{ readonly confirmationId: string; readonly actingPrincipal: string }> {
+    const watch = this.store.getWatch(watchId);
+    if (watch === undefined) throw new AppError("app_invalid", `watch ${watchId} not found`);
+    return await this.createWatchConfirmation(
+      "watch_reconfirm",
+      { kind: "watch_reconfirm", watchId, version: watch.version, frontierChoice },
+      { watchId, frontierChoice },
+    );
+  }
+
+  invalidateConfirmation(confirmationId: string): void {
+    this.store.invalidateConfirmation(confirmationId);
+  }
+
+  async confirmWatchProposal(proposal: WatchProposal, confirmationId?: string): Promise<unknown> {
+    const subject = this.watchCreateSubject(proposal);
+    const id = confirmationId ?? (await this.prepareWatchCreate(proposal)).confirmationId;
+    this.consumeWatchConfirmation(id, "watch_create", subject);
+    const confirmed = new WatchManager(this.store).confirmProposal(proposal, {
       ownerSession: this.ownerSession,
       configGeneration: this.config.generation,
       profileJson: JSON.stringify(this.config.modelProfile),
       frontierChoice: "new_baseline",
     });
+    this.logger.info("watch.confirmed", {
+      watchId: confirmed.watch.id,
+      activationId: confirmed.activation.id,
+      repos: proposal.repos,
+      permittedActions: proposal.permittedActions,
+      confirmationId: id,
+    });
+    return confirmed;
   }
 
-  stopWatch(watchId: string): unknown {
-    return new WatchManager(this.store).stopWatch(watchId);
+  async stopWatch(watchId: string, confirmationId?: string): Promise<unknown> {
+    const watch = this.store.getWatch(watchId);
+    if (watch === undefined) throw new AppError("app_invalid", `watch ${watchId} not found`);
+    const subject = { kind: "watch_stop", watchId, version: watch.version };
+    const id = confirmationId ?? (await this.prepareWatchStop(watchId)).confirmationId;
+    this.consumeWatchConfirmation(id, "watch_stop", subject);
+    const stopped = new WatchManager(this.store).stopWatch(watchId);
+    this.logger.info("watch.stopped", {
+      watchId,
+      stoppedActivations: stopped.stoppedActivations,
+      cancelledPendingWrites: stopped.cancelledPendingWrites,
+      confirmationId: id,
+    });
+    return stopped;
   }
 
-  reconfirmWatch(
+  async reconfirmWatch(
     watchId: string,
     frontierChoice: "new_baseline" | "catch_up",
-  ): unknown {
-    return new WatchManager(this.store).reconfirmWatch(watchId, {
+    confirmationId?: string,
+  ): Promise<unknown> {
+    const watch = this.store.getWatch(watchId);
+    if (watch === undefined) throw new AppError("app_invalid", `watch ${watchId} not found`);
+    const subject = { kind: "watch_reconfirm", watchId, version: watch.version, frontierChoice };
+    const id =
+      confirmationId ?? (await this.prepareWatchReconfirm(watchId, frontierChoice)).confirmationId;
+    this.consumeWatchConfirmation(id, "watch_reconfirm", subject);
+    const reconfirmed = new WatchManager(this.store).reconfirmWatch(watchId, {
       ownerSession: this.ownerSession,
       configGeneration: this.config.generation,
       profileJson: JSON.stringify(this.config.modelProfile),
       frontierChoice,
     });
+    this.logger.info("watch.reconfirmed", {
+      watchId,
+      activationId: reconfirmed.activation.id,
+      frontierChoice,
+      confirmationId: id,
+    });
+    return reconfirmed;
+  }
+
+  async prepareThreadAction(
+    cycleId: string,
+    threadNodeId: string,
+    resolve: boolean,
+    permittedActions: readonly string[] = ALL_REVIEW_ACTIONS,
+  ): Promise<PendingThreadAction> {
+    const cycle = this.store.getCycle(cycleId);
+    if (cycle === undefined) throw new AppError("app_invalid", `cycle ${cycleId} not found`);
+    const user = await this.verifyGithubPrincipal();
+    const confirmation = createThreadActionConfirmation(this.store, {
+      cycle,
+      threadNodeId,
+      resolve,
+      actingPrincipal: user.principal,
+    });
+    this.logger.info("publish.thread_confirmation_prepared", {
+      cycleId,
+      threadNodeId,
+      resolve,
+      confirmationId: confirmation.id,
+    });
+    return {
+      cycle,
+      threadNodeId,
+      resolve,
+      confirmationId: confirmation.id,
+      actingPrincipal: user.principal,
+      credentialPointer: this.config.credentials.github?.label ?? "github",
+      permittedActions: [...permittedActions],
+    };
+  }
+
+  async prepareSimpleAction(
+    cycleId: string,
+    kind: "pr_comment" | "reply_comment",
+    body: string,
+    commentId?: string,
+    permittedActions: readonly string[] = ALL_REVIEW_ACTIONS,
+  ): Promise<PendingSimpleAction> {
+    const cycle = this.store.getCycle(cycleId);
+    if (cycle === undefined) throw new AppError("app_invalid", `cycle ${cycleId} not found`);
+    const user = await this.verifyGithubPrincipal();
+    const confirmation = createSimpleActionConfirmation(this.store, {
+      cycle,
+      kind,
+      body,
+      ...(commentId === undefined ? {} : { commentId }),
+      actingPrincipal: user.principal,
+    });
+    this.logger.info("publish.simple_confirmation_prepared", {
+      cycleId,
+      kind,
+      confirmationId: confirmation.id,
+    });
+    return {
+      cycle,
+      kind,
+      body,
+      ...(commentId === undefined ? {} : { commentId }),
+      confirmationId: confirmation.id,
+      actingPrincipal: user.principal,
+      credentialPointer: this.config.credentials.github?.label ?? "github",
+      permittedActions: [...permittedActions],
+    };
+  }
+
+  async publishSimpleAction(
+    pending: PendingSimpleAction,
+    confirmed: boolean,
+  ): Promise<{ readonly outcome: string; readonly reason?: string; readonly intentId?: string; readonly remoteId?: string }> {
+    if (!confirmed) {
+      this.store.invalidateConfirmation(pending.confirmationId);
+      return { outcome: "rejected" };
+    }
+    const client = await this.github();
+    this.logger.info("publish.simple_confirmed", {
+      cycleId: pending.cycle.id,
+      kind: pending.kind,
+      confirmationId: pending.confirmationId,
+    });
+    const result = await publishSimpleActionCall({
+      store: this.store,
+      github: client,
+      cycle: pending.cycle,
+      mode: this.dryRun ? "dry_run" : "live",
+      authority: { kind: "supervised", confirmationId: pending.confirmationId },
+      permittedActions: pending.permittedActions,
+      actingPrincipal: pending.actingPrincipal,
+      credentialPointer: pending.credentialPointer,
+      kind: pending.kind,
+      body: pending.body,
+      ...(pending.commentId === undefined ? {} : { commentId: pending.commentId }),
+      logger: this.logger,
+    });
+    if (result.reason === "unauthenticated") this.handleAuthFailure();
+    return {
+      outcome: result.intent.outcome,
+      ...(result.reason === undefined ? {} : { reason: result.reason }),
+      intentId: result.intent.id,
+      ...(result.remoteId === undefined ? {} : { remoteId: result.remoteId }),
+    };
+  }
+
+  async publishThreadAction(
+    pending: PendingThreadAction,
+    confirmed: boolean,
+  ): Promise<{ readonly outcome: string; readonly reason?: string; readonly intentId?: string; readonly remoteId?: string }> {
+    if (!confirmed) {
+      this.store.invalidateConfirmation(pending.confirmationId);
+      return { outcome: "rejected" };
+    }
+    const client = await this.github();
+    this.logger.info("publish.thread_confirmed", {
+      cycleId: pending.cycle.id,
+      threadNodeId: pending.threadNodeId,
+      resolve: pending.resolve,
+      confirmationId: pending.confirmationId,
+    });
+    const result = await publishThreadActionCall({
+      store: this.store,
+      github: client,
+      cycle: pending.cycle,
+      mode: this.dryRun ? "dry_run" : "live",
+      authority: { kind: "supervised", confirmationId: pending.confirmationId },
+      permittedActions: pending.permittedActions,
+      actingPrincipal: pending.actingPrincipal,
+      credentialPointer: pending.credentialPointer,
+      threadNodeId: pending.threadNodeId,
+      resolve: pending.resolve,
+      logger: this.logger,
+    });
+    if (result.reason === "unauthenticated") this.handleAuthFailure();
+    return {
+      outcome: result.intent.outcome,
+      ...(result.reason === undefined ? {} : { reason: result.reason }),
+      intentId: result.intent.id,
+      ...(result.remoteId === undefined ? {} : { remoteId: result.remoteId }),
+    };
   }
 
   async review(url: string): Promise<ReviewRunResult> {
+    this.ensureCapabilityProbe();
+    this.logger.info("review.requested", { prUrl: url.split("?")[0] });
     await this.verifyGithubPrincipal();
-    let providerKey: string;
-    try {
-      providerKey = await this.resolver.resolve(this.config.modelProfile.provider);
-    } catch (error) {
-      throw new AppError(
-        "credential_unresolved",
-        error instanceof Error ? error.message : "provider credential unresolved",
-      );
-    }
+    const providerKey = await this.resolveModelKey();
     const client = await this.github();
     const skillBundle = await this.ensureSkillBundle();
     const provider = this.providerFactory(this.config.modelProfile, this.config);
-    return await runReviewCycle({
-      store: this.store,
-      github: client,
-      provider,
-      profile: this.config.modelProfile,
-      apiKey: providerKey,
-      skillBundle,
-      reviewerCount: this.config.reviewerCount,
-      prUrl: url,
-      configGeneration: this.config.generation,
-    });
+    try {
+      const result = await runReviewCycle({
+        store: this.store,
+        github: client,
+        provider,
+        profile: this.config.modelProfile,
+        apiKey: providerKey,
+        skillBundle,
+        reviewerCount: this.config.reviewerCount,
+        prUrl: url,
+        configGeneration: this.config.generation,
+        logger: this.logger,
+      });
+      this.logger.info("review.finished", {
+        status: result.status,
+        cycleId: result.cycle.id,
+        verdict: result.cycle.verdict,
+        reason: result.reason,
+      });
+      return result;
+    } catch (error) {
+      if (error instanceof GitHubError && error.code === "unauthenticated") {
+        this.handleAuthFailure();
+        throw new AppError("credential_unresolved", "GitHub credential rejected; explicit rebind required");
+      }
+      throw error;
+    }
   }
 
   async prepareSupervisedPublish(
     cycle: NonNullable<ReturnType<Store["getCycle"]>>,
     draft: ReviewDraft,
-    permittedActions: readonly string[] = ["comment", "approve"],
+    permittedActions: readonly string[] = ALL_REVIEW_ACTIONS,
   ): Promise<PendingPublish> {
     const user = await this.verifyGithubPrincipal();
     const confirmation = createPublishConfirmation(this.store, {
@@ -373,6 +884,12 @@ export class App {
       draft,
       actingPrincipal: user.principal,
       permittedActions,
+    });
+    this.logger.info("publish.confirmation_prepared", {
+      cycleId: cycle.id,
+      confirmationId: confirmation.id,
+      permittedActions,
+      inlineComments: draft.inlineComments.length,
     });
     return {
       cycleId: cycle.id,
@@ -396,6 +913,10 @@ export class App {
       return { outcome: "rejected" };
     }
     const client = await this.github();
+    this.logger.info("publish.supervised_confirmed", {
+      cycleId: pending.cycleId,
+      confirmationId: pending.confirmationId,
+    });
     const result = await publishReview({
       store: this.store,
       github: client,
@@ -406,7 +927,9 @@ export class App {
       permittedActions: pending.permittedActions,
       actingPrincipal: pending.actingPrincipal,
       credentialPointer: pending.credentialPointer,
+      logger: this.logger,
     });
+    if (result.reason === "unauthenticated") this.handleAuthFailure();
     return {
       outcome: result.intent.outcome,
       ...(result.reason === undefined ? {} : { reason: result.reason }),
@@ -418,7 +941,7 @@ export class App {
   async publishDryRunWithoutConfirmation(
     cycle: NonNullable<ReturnType<Store["getCycle"]>>,
     draft: ReviewDraft,
-    permittedActions: readonly string[] = ["comment", "approve"],
+    permittedActions: readonly string[] = ALL_REVIEW_ACTIONS,
   ): Promise<{ readonly outcome: string; readonly intentId: string }> {
     const user = await this.verifyGithubPrincipal();
     const client = await this.github();
@@ -432,6 +955,7 @@ export class App {
       permittedActions,
       actingPrincipal: user.principal,
       credentialPointer: this.config.credentials.github?.label ?? "github",
+      logger: this.logger,
     });
     return { outcome: result.intent.outcome, intentId: result.intent.id };
   }
@@ -451,19 +975,41 @@ export class App {
       permittedActions: request.permittedActions,
       actingPrincipal,
       credentialPointer: this.config.credentials.github?.label ?? "github",
+      logger: this.logger,
     });
     return { ...result, publication };
   }
 
   async pollOnce(): Promise<PollOnceResult> {
+    this.ensureCapabilityProbe();
     await this.verifyGithubPrincipal();
     const client = await this.github();
-    return await pollOnce({
-      store: this.store,
-      github: client,
-      ownerSession: this.ownerSession,
-      runReview: async (request) => await this.reviewAndPublishForWatch(request),
-    });
+    try {
+      const result = await pollOnce({
+        store: this.store,
+        github: client,
+        ownerSession: this.ownerSession,
+        runReview: async (request) => await this.reviewAndPublishForWatch(request),
+      });
+      this.logger.info("poll.finished", {
+        checked: result.checked,
+        matched: result.matched,
+        claimed: result.claimed,
+        unevaluable: result.unevaluable,
+        processed: result.processed,
+        errorCount: result.errors.length,
+      });
+      if (result.errors.length > 0) {
+        this.logger.warn("poll.errors", { errors: result.errors });
+      }
+      return result;
+    } catch (error) {
+      if (error instanceof GitHubError && error.code === "unauthenticated") {
+        this.handleAuthFailure();
+        throw new AppError("credential_unresolved", "GitHub credential rejected; explicit rebind required");
+      }
+      throw error;
+    }
   }
 
   async reconcileWrites(): Promise<readonly string[]> {
@@ -471,22 +1017,31 @@ export class App {
     const reconciled: string[] = [];
     for (const intent of this.store.listUnresolvedWriteIntents()) {
       if (intent.outcome !== "indeterminate") continue;
-      const updated = await reconcileIntent({ store: this.store, github: client, intentId: intent.id });
-      if (updated.outcome === "posted") reconciled.push(updated.id);
+      try {
+        const updated = await reconcileIntent({
+          store: this.store,
+          github: client,
+          intentId: intent.id,
+          logger: this.logger,
+        });
+        if (updated.outcome === "posted") reconciled.push(updated.id);
+      } catch (error) {
+        if (error instanceof GitHubError && error.code === "unauthenticated") {
+          this.handleAuthFailure();
+          throw new AppError("credential_unresolved", "GitHub credential rejected; explicit rebind required");
+        }
+        throw error;
+      }
+    }
+    if (reconciled.length > 0) {
+      this.logger.info("publish.reconciled_batch", { intentIds: reconciled });
     }
     return reconciled;
   }
 
   async createConversation(): Promise<ConversationCoordinator> {
-    let apiKey: string;
-    try {
-      apiKey = await this.resolver.resolve(this.config.modelProfile.provider);
-    } catch (error) {
-      throw new AppError(
-        "credential_unresolved",
-        error instanceof Error ? error.message : "coordinator credential unresolved",
-      );
-    }
+    this.ensureCapabilityProbe();
+    const apiKey = await this.resolveModelKey();
     const provider = this.providerFactory(this.config.modelProfile, this.config);
     return new ConversationCoordinator({
       app: this,
@@ -529,9 +1084,14 @@ export type PendingAction =
       readonly pending: PendingPublish;
       readonly previewText: string;
     }
-  | { readonly kind: "watch_create"; readonly proposal: WatchProposal }
-  | { readonly kind: "watch_stop"; readonly watchId: string }
-  | { readonly kind: "watch_reconfirm"; readonly watchId: string; readonly frontierChoice: "new_baseline" | "catch_up" };
+  | { readonly kind: "watch_create"; readonly proposal: WatchProposal; readonly confirmationId: string }
+  | { readonly kind: "watch_stop"; readonly watchId: string; readonly confirmationId: string }
+  | {
+      readonly kind: "watch_reconfirm";
+      readonly watchId: string;
+      readonly frontierChoice: "new_baseline" | "catch_up";
+      readonly confirmationId: string;
+    };
 
 export interface PendingInterpretation {
   readonly decision: "confirm" | "deny" | "clarify";
@@ -609,7 +1169,8 @@ export class DefaultConversationInterpreter implements ConversationInterpreter {
   }): Promise<ConversationInterpretation> {
     const system =
       "You are the Talking Cricket coordinator. Interpret the operator's natural-English message into one of the listed actions or none. Never invent a confirmation for a pending action. For review_pr return url. For watch_create return repos, permittedActions subset of comment/approve/reply/resolve_thread, provenanceText. For watch_stop return watchId. For watch_reconfirm return watchId and frontierChoice new_baseline or catch_up. Keep reply short and conversational.";
-    const result = await this.provider.complete(
+    const result = await completeGuarded(
+      this.provider,
       {
         profile: this.profile,
         system,
@@ -664,7 +1225,8 @@ export class DefaultConversationInterpreter implements ConversationInterpreter {
     readonly text: string;
     readonly pendingSummary: string;
   }): Promise<PendingInterpretation> {
-    const result = await this.provider.complete(
+    const result = await completeGuarded(
+      this.provider,
       {
         profile: this.profile,
         system:
@@ -742,6 +1304,8 @@ export class ConversationCoordinator {
       if (interpretation.decision === "deny") {
         if (pending.kind === "publish_review") {
           await this.app.publishSupervised(pending.pending, false);
+        } else {
+          this.app.invalidateConfirmation(pending.confirmationId);
         }
         const reply = `${interpretation.reply}\nDeclined. Nothing was changed.`;
         this.history.push(`coordinator: ${reply}`);
@@ -772,15 +1336,19 @@ export class ConversationCoordinator {
         return `Publication ended with outcome ${result.outcome}${result.reason === undefined ? "" : ` (${result.reason})`}.`;
       }
       case "watch_create": {
-        const confirmed = this.app.confirmWatchProposal(pending.proposal);
+        const confirmed = await this.app.confirmWatchProposal(pending.proposal, pending.confirmationId);
         return `Monitoring watch started. ${JSON.stringify(confirmed)}`;
       }
       case "watch_stop": {
-        const stopped = this.app.stopWatch(pending.watchId);
+        const stopped = await this.app.stopWatch(pending.watchId, pending.confirmationId);
         return `Watch stopped. ${JSON.stringify(stopped)}`;
       }
       case "watch_reconfirm": {
-        const confirmed = this.app.reconfirmWatch(pending.watchId, pending.frontierChoice);
+        const confirmed = await this.app.reconfirmWatch(
+          pending.watchId,
+          pending.frontierChoice,
+          pending.confirmationId,
+        );
         return `Watch reconfirmed and active. ${JSON.stringify(confirmed)}`;
       }
     }
@@ -812,14 +1380,14 @@ export class ConversationCoordinator {
           const publication = await this.app.publishDryRunWithoutConfirmation(
             result.cycle,
             result.draft,
-            ["comment", "approve"],
+            [...ALL_REVIEW_ACTIONS],
           );
           return `${reply}\nReview complete. Draft summary: ${result.result?.summary ?? ""}\nDry-run recorded ${result.draft.inlineComments.length} inline comments as no-op ${publication.intentId}.${overlapText}`;
         }
         const pending = await this.app.prepareSupervisedPublish(
           result.cycle,
           result.draft,
-          ["comment", "approve"],
+          [...ALL_REVIEW_ACTIONS],
         );
         this.pending = {
           kind: "publish_review",
@@ -834,19 +1402,36 @@ export class ConversationCoordinator {
           permittedActions: action.permittedActions,
           provenanceText: action.provenanceText,
         });
-        this.pending = { kind: "watch_create", proposal };
+        const prepared = await this.app.prepareWatchCreate(proposal);
+        this.pending = {
+          kind: "watch_create",
+          proposal,
+          confirmationId: prepared.confirmationId,
+        };
         return `${reply}\n${proposal.confirmationText}\nDo you confirm starting this watch?`;
       }
-      case "watch_stop":
-        this.pending = { kind: "watch_stop", watchId: action.watchId };
+      case "watch_stop": {
+        const prepared = await this.app.prepareWatchStop(action.watchId);
+        this.pending = {
+          kind: "watch_stop",
+          watchId: action.watchId,
+          confirmationId: prepared.confirmationId,
+        };
         return `${reply}\nStop monitoring watch ${action.watchId}? In-flight reviews continue; pending automatic writes are cancelled.`;
-      case "watch_reconfirm":
+      }
+      case "watch_reconfirm": {
+        const prepared = await this.app.prepareWatchReconfirm(
+          action.watchId,
+          action.frontierChoice,
+        );
         this.pending = {
           kind: "watch_reconfirm",
           watchId: action.watchId,
           frontierChoice: action.frontierChoice,
+          confirmationId: prepared.confirmationId,
         };
         return `${reply}\nReactivate watch ${action.watchId} with frontier ${action.frontierChoice}? Matching PRs will be reviewed and posted autonomously until stopped.`;
+      }
     }
   }
 }

@@ -37,11 +37,17 @@ export class GovernorBlockedError extends Error {
 export interface ConditionalObservation {
   readonly complete: boolean;
   readonly etag?: string;
+  readonly lastModified?: string;
   readonly coverageBoundary?: string;
 }
 
 export function conditionalRequestAllowed(prior: ConditionalObservation | undefined): boolean {
-  return prior !== undefined && prior.complete && typeof prior.etag === "string" && prior.etag.length > 0;
+  return (
+    prior !== undefined &&
+    prior.complete &&
+    ((typeof prior.etag === "string" && prior.etag.length > 0) ||
+      (typeof prior.lastModified === "string" && prior.lastModified.length > 0))
+  );
 }
 
 export function interpretConditionalStatus(

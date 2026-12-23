@@ -6,9 +6,12 @@ import {
   OpenCodeGoProvider,
   ProviderError,
   capabilitiesFor,
+  completeGuarded,
   probeProvider,
   reportedUsage,
   type FetchLike,
+  type Provider,
+  type ProviderResult,
 } from "../src/providers.ts";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -160,4 +163,71 @@ test("capabilities are profile-qualified and probe requires strict JSON ok", asy
   const probe = await probeProvider(provider, "k", "probe-session");
   assert.equal(probe.outcome, "passed");
   assert.equal(provider.calls.length, 1);
+});
+
+
+test("completeGuarded compacts older messages and rejects indivisible oversized input", async () => {
+  const calls: Array<{ readonly system: string; readonly messages: number }> = [];
+  const smallProvider: Provider = {
+    capabilities: {
+      provider: "opencode-go",
+      apiFamily: "openai-completions",
+      endpoint: "https://example.invalid",
+      model: "small-model",
+      effort: "",
+      contextWindow: 2700,
+      maxOutputTokens: 100,
+      adapterContractVersion: "1",
+      strictSchemaRequired: true,
+      requiresReasoningReplay: false,
+    },
+    async complete(request): Promise<ProviderResult> {
+      calls.push({ system: request.system, messages: request.messages.length });
+      if (request.system.includes("Summarise the older conversation")) {
+        return { kind: "final", text: "short checkpoint", parsed: undefined, usage: reportedUsage(1, 1, 0, 2) };
+      }
+      return { kind: "final", text: "final", parsed: undefined, usage: reportedUsage(1, 1, 0, 2) };
+    },
+  };
+  const profile = { provider: "opencode-go" as const, model: "deepseek-v4.1-flash" };
+  const compacted = await completeGuarded(
+    smallProvider,
+    {
+      profile,
+      system: "sys",
+      messages: Array.from({ length: 4 }, (_, index) => ({
+        role: "user" as const,
+        content: `message-${index}-${"x".repeat(600)}`,
+      })),
+    },
+    "key",
+    "session",
+  );
+  assert.equal(compacted.kind, "final");
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]?.system.includes("Summarise"), true);
+  assert.equal(calls[1]?.messages, 2);
+  assert.equal(calls[1]?.system.includes("Checkpoint (CP1-CP4)"), true);
+
+  let called = false;
+  const tinyProvider: Provider = {
+    ...smallProvider,
+    capabilities: { ...smallProvider.capabilities, contextWindow: 1000, maxOutputTokens: 100 },
+    async complete(): Promise<ProviderResult> {
+      called = true;
+      return { kind: "final", text: "never", parsed: undefined, usage: reportedUsage(1, 1, 0, 2) };
+    },
+  };
+  const rejected = await completeGuarded(
+    tinyProvider,
+    {
+      profile,
+      system: "sys",
+      messages: [{ role: "user", content: "x".repeat(20_000) }],
+    },
+    "key",
+    "session",
+  );
+  assert.equal(rejected.kind, "capacity_rejected");
+  assert.equal(called, false);
 });

@@ -1,16 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, writeFile, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateConfig, type Config } from "../src/config.ts";
 import { SecretResolver } from "../src/secrets.ts";
-import { comparisonFingerprintFrom, type PullEvidence, type PullSummary } from "../src/github.ts";
-import { FakeProvider, reportedUsage } from "../src/providers.ts";
+import { GitHubError, comparisonFingerprintFrom, type PullEvidence, type PullSummary } from "../src/github.ts";
+import { FakeProvider, capabilitiesFor, reportedUsage } from "../src/providers.ts";
 import {
   App,
   AppError,
   ConversationCoordinator,
+  HARNESS_VERSION,
   type ConversationInterpretation,
   type ConversationInterpreter,
   type PendingInterpretation,
@@ -86,17 +87,24 @@ function makeEvidence(): PullEvidence {
 
 class FakeGitHub {
   principal = { id: 1, login: "alice", principal: "1:alice" };
+  failAuth = false;
   reviewCalls: Array<{ event: string; body: string; comments: number }> = [];
   openPulls: readonly PullSummary[] = [];
 
   async getAuthenticatedUser() {
+    if (this.failAuth) throw new GitHubError("unauthenticated", "bad token", { status: 401 });
     return this.principal;
   }
   async fetchEvidence() {
     return makeEvidence();
   }
   async listOpenPulls() {
-    return { pulls: this.openPulls, complete: true };
+    return {
+      pulls: this.openPulls,
+      complete: true,
+      notModified: false,
+      validator: { complete: true, etag: "etag-open", coverageBoundary: `pulls:${this.openPulls.length}` },
+    };
   }
   async listUserTeams() {
     return [];
@@ -114,6 +122,9 @@ class FakeGitHub {
   async searchMarker() {
     return [];
   }
+  async resolveThread(threadNodeId: string, _resolve: boolean) {
+    return { id: threadNodeId };
+  }
 }
 
 function makeProviderFactory(): () => FakeProvider {
@@ -121,6 +132,14 @@ function makeProviderFactory(): () => FakeProvider {
     { provider: "opencode-go", model: "deepseek-v4.1-flash" },
     (request) => {
       const text = request.messages.map((message) => message.content).join("\n");
+      if (request.system.includes("Return the JSON object {\"ok\": true}.")) {
+        return {
+          kind: "final",
+          text: "{\"ok\":true}",
+          parsed: { ok: true },
+          usage: reportedUsage(1, 1, 0, 2),
+        };
+      }
       if (text.includes("Accepted reviewer reports:")) {
         return {
           kind: "final",
@@ -154,6 +173,7 @@ async function withApp(
     configPath: string;
   }) => Promise<void>,
   dryRun = false,
+  autoProbe = true,
 ): Promise<void> {
   const dir = await mkdtemp(join(tmpdir(), "tc-coordinator-"));
   const configPath = join(dir, "config.json");
@@ -170,6 +190,10 @@ async function withApp(
     skillRoot: process.cwd(),
   });
   try {
+    if (autoProbe) {
+      const probe = await app.probeProfile();
+      assert.equal(probe.outcome, "passed");
+    }
     await fn({ app, github, dir, configPath });
   } finally {
     app.close();
@@ -216,6 +240,38 @@ test("app owns lease, exposes safe status, reloads config and blocks second owne
     assert.equal(reloaded.activeGeneration, 2);
     assert.deepEqual(reloaded.diff, []);
   });
+});
+
+test("profile admission requires a fresh passing capability probe", async () => {
+  await withApp(async ({ app }) => {
+    await assert.rejects(
+      async () => await app.review("https://github.com/acme/widget/pull/7"),
+      (error: unknown) => error instanceof AppError && error.code === "capability_unsupported",
+    );
+    const passed = await app.probeProfile();
+    assert.equal(passed.outcome, "passed");
+    const result = await app.review("https://github.com/acme/widget/pull/7");
+    assert.equal(result.status, "frozen");
+
+    const caps = capabilitiesFor(app.currentConfig.modelProfile);
+    app.store.recordCapabilityProbe({
+      id: "failed-newer-probe",
+      provider: caps.provider,
+      apiFamily: caps.apiFamily,
+      endpoint: caps.endpoint,
+      model: caps.model,
+      effort: caps.effort,
+      adapterContractVersion: caps.adapterContractVersion,
+      capabilitiesJson: JSON.stringify(caps),
+      outcome: "failed",
+      checkedAt: Date.now() + 1000,
+      harnessVersion: HARNESS_VERSION,
+    });
+    await assert.rejects(
+      async () => await app.review("https://github.com/acme/widget/pull/7"),
+      (error: unknown) => error instanceof AppError && error.code === "capability_unsupported",
+    );
+  }, false, false);
 });
 
 test("dry-run conversation review records no-op without a publish confirmation", async () => {
@@ -316,7 +372,7 @@ test("poll once reviews matching PR under watch with dry-run no-op", async () =>
       permittedActions: ["comment"],
       provenanceText: "monitor",
     });
-    app.confirmWatchProposal(proposal);
+    await app.confirmWatchProposal(proposal);
     github.openPulls = [
       {
         owner: "acme",
@@ -345,5 +401,134 @@ test("poll once reviews matching PR under watch with dry-run no-op", async () =>
     assert.equal(github.reviewCalls.length, 0);
     const second = await app.pollOnce();
     assert.equal(second.claimed, 0);
+  }, true);
+});
+
+
+test("401 evicts credential cache, invalidates binding and confirmations, and blocks until rebind", async () => {
+  await withApp(async ({ app, github }) => {
+    const url = "https://github.com/acme/widget/pull/7";
+    const first = await app.review(url);
+    assert.equal(first.status, "frozen");
+    assert.ok(first.draft !== undefined);
+    const pending = await app.prepareSupervisedPublish(first.cycle, first.draft as NonNullable<typeof first.draft>);
+    assert.equal(
+      app.resolver.status().find((entry) => entry.role === "github")?.resolved,
+      true,
+    );
+    github.failAuth = true;
+    await assert.rejects(
+      async () => await app.review(url),
+      (error: unknown) => error instanceof AppError && error.code === "credential_unresolved",
+    );
+    const pointer = app.currentConfig.credentials.github?.label ?? "github";
+    assert.equal(app.store.getCredentialBinding(pointer, "github")?.state, "invalid");
+    assert.equal(app.store.getConfirmation(pending.confirmationId)?.status, "invalidated");
+    assert.equal(
+      app.resolver.status().find((entry) => entry.role === "github")?.resolved,
+      false,
+    );
+    github.failAuth = false;
+    await assert.rejects(
+      async () => await app.review(url),
+      (error: unknown) => error instanceof AppError && error.code === "credential_unresolved",
+    );
+    await app.rebindCredential();
+    const recovered = await app.review(url);
+    assert.equal(recovered.status, "frozen");
+  });
+});
+
+test("watch confirmations are persisted and stop cancels pending automatic write intents", async () => {
+  await withApp(async ({ app }) => {
+    const proposal = app.createWatchProposal({
+      repos: ["acme/widget"],
+      permittedActions: ["comment"],
+      provenanceText: "monitor",
+    });
+    const prepared = await app.prepareWatchCreate(proposal);
+    assert.equal(app.store.getConfirmation(prepared.confirmationId)?.status, "pending");
+    await app.confirmWatchProposal(proposal, prepared.confirmationId);
+    assert.equal(app.store.getConfirmation(prepared.confirmationId)?.status, "consumed");
+    const watch = app.store.listWatches()[0];
+    assert.ok(watch !== undefined);
+    const activation = app.store.listActivations(watch.id)[0];
+    assert.ok(activation !== undefined);
+    app.store.createCycle({
+      id: "cycle-watch",
+      repoFullName: "acme/widget",
+      prNumber: 7,
+      headSha: "head",
+      baseSha: "base",
+      comparisonFingerprint: "fp",
+      profileJson: JSON.stringify(app.currentConfig.modelProfile),
+      configGeneration: 1,
+      executionEpoch: "e",
+      contextEpoch: "c",
+      contextRevision: 0,
+      status: "frozen",
+      pinJson: "{}",
+      watchId: watch.id,
+      activationId: activation.id,
+    });
+    app.store.createWriteIntent({
+      id: "pending-watch-intent",
+      cycleId: "cycle-watch",
+      kind: "review_submit_comment",
+      targetJson: JSON.stringify({ owner: "acme", repo: "widget", repoFullName: "acme/widget", number: 7, headSha: "head" }),
+      payloadJson: "{}",
+      bodyDigest: "d",
+      marker: "m",
+      mode: "live",
+      authorisingOriginJson: JSON.stringify({ kind: "watch", watchId: watch.id, activationId: activation.id }),
+      actingPrincipal: "1:alice",
+      credentialPointer: "keychain:tc-github#token",
+    });
+    const stopPrepared = await app.prepareWatchStop(watch.id);
+    assert.equal(app.store.getConfirmation(stopPrepared.confirmationId)?.status, "pending");
+    const stopped = (await app.stopWatch(watch.id, stopPrepared.confirmationId)) as {
+      cancelledPendingWrites: number;
+    };
+    assert.equal(stopped.cancelledPendingWrites, 1);
+    assert.equal(app.store.getWriteIntent("pending-watch-intent")?.outcome, "failed");
+    assert.equal(app.store.getConfirmation(stopPrepared.confirmationId)?.status, "consumed");
+  });
+});
+
+test("coordinator exposes confirmed reply and thread actions through publisher", async () => {
+  await withApp(async ({ app, github }) => {
+    const reviewed = await app.review("https://github.com/acme/widget/pull/7");
+    assert.equal(reviewed.status, "frozen");
+    const simple = await app.prepareSimpleAction(reviewed.cycle.id, "pr_comment", "please add a test");
+    const posted = await app.publishSimpleAction(simple, true);
+    assert.equal(posted.outcome, "posted");
+    assert.equal(posted.remoteId, "comment-1");
+
+    const thread = await app.prepareThreadAction(reviewed.cycle.id, "thread-9", true);
+    const resolved = await app.publishThreadAction(thread, true);
+    assert.equal(resolved.outcome, "posted");
+    assert.equal(resolved.remoteId, "thread-9");
+    const deniedThread = await app.prepareThreadAction(reviewed.cycle.id, "thread-10", false);
+    const denied = await app.publishThreadAction(deniedThread, false);
+    assert.equal(denied.outcome, "rejected");
+    assert.equal(app.store.getConfirmation(deniedThread.confirmationId)?.status, "invalidated");
+  });
+});
+
+
+test("app writes structured safe logs to the local log file", async () => {
+  await withApp(async ({ app, dir }) => {
+    const result = await app.review("https://github.com/acme/widget/pull/7");
+    assert.equal(result.status, "frozen");
+    const logText = await readFile(join(dir, "talking-cricket.log"), "utf8");
+    const lines = logText
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { event?: string; token?: unknown });
+    assert.ok(lines.some((line) => line.event === "app.started"));
+    assert.ok(lines.some((line) => line.event === "probe.passed"));
+    assert.ok(lines.some((line) => line.event === "review.frozen"));
+    assert.ok(!logText.includes("gh-token"));
+    assert.ok(!logText.includes("model-token"));
   }, true);
 });
