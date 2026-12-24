@@ -13,6 +13,7 @@ import {
   AppError,
   ConversationCoordinator,
   DefaultConversationInterpreter,
+  explainReviewOutcome,
   formatProposedComments,
   HARNESS_VERSION,
   isPublicationRequest,
@@ -1290,4 +1291,55 @@ test("explicit review request with /pulls URL runs even when model returns actio
     normalized.action.kind === "review_open_prs" ? normalized.action.url : undefined,
     "https://github.com/laserdisc-io/log-effect",
   );
+});
+
+
+test("review failure and unconverged explanations state meaning, cause, preservation and next step", () => {
+  const base = {
+    status: "failed" as const,
+    cycle: { id: "c", resultJson: null },
+    reports: [],
+  };
+  const satisfaction = explainReviewOutcome({
+    ...base,
+    reason: "satisfaction_check_failed",
+    cycle: { id: "c", resultJson: JSON.stringify({ error: "satisfaction_check_failed", detail: "transport_error", round: 0 }) },
+  } as never);
+  assert.ok(satisfaction.includes("satisfaction check"));
+  assert.ok(satisfaction.includes("connection or response stream failed"));
+  assert.ok(satisfaction.includes("no proposed comments were posted"));
+  assert.ok(satisfaction.includes("Retry the review"));
+
+  const unconverged = explainReviewOutcome({
+    status: "unconverged",
+    cycle: { id: "c", resultJson: JSON.stringify({ acceptedSlots: [1], missingSlots: [2, 3] }) },
+    reports: [
+      { slot: 1, status: "accepted" },
+      { slot: 2, status: "invalid" },
+      { slot: 3, status: "failed" },
+    ],
+    reason: "missing_reviewer_reports",
+  } as never);
+  assert.ok(unconverged.includes("did not converge"));
+  assert.ok(unconverged.includes("Accepted reviewer reports: 1 of 3"));
+  assert.ok(unconverged.includes("Missing/failed/invalid reviewer slots: 2, 3"));
+  assert.ok(unconverged.includes("No consolidated draft was frozen"));
+  assert.ok(unconverged.includes("Retry the review"));
+
+  const unsatisfied = explainReviewOutcome({
+    ...base,
+    reason: "review_not_satisfied",
+    cycle: { id: "c", resultJson: JSON.stringify({ feedback: "The draft misses a CI failure.", rounds: 3 }) },
+  } as never);
+  assert.ok(unsatisfied.includes("follow-up rounds (3)"));
+  assert.ok(unsatisfied.includes("The draft misses a CI failure."));
+  assert.ok(unsatisfied.includes("What to do next"));
+
+  const synthesisInvalid = explainReviewOutcome({
+    ...base,
+    reason: "synthesis_invalid",
+    cycle: { id: "c", resultJson: JSON.stringify({ detail: "inline comment explanation is required" }) },
+  } as never);
+  assert.ok(synthesisInvalid.includes("failed validation"));
+  assert.ok(synthesisInvalid.includes("inline comment explanation is required"));
 });

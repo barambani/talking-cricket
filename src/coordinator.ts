@@ -1767,6 +1767,8 @@ export class ConversationCoordinator {
         `Review ${result.status === "unconverged" ? "did not converge" : "failed"}`,
         `  • Status: ${result.status}`,
         `  • Reason: ${result.reason}`,
+        "",
+        explainReviewOutcome(result),
       ].join("\n");
       return { text, details: text };
     }
@@ -2017,6 +2019,144 @@ export class ConversationCoordinator {
 
 }
 
+
+type NonFrozenReviewResult = Exclude<ReviewRunResult, { readonly status: "frozen" }>;
+
+function describeProviderOutcome(outcome: unknown): string {
+  switch (outcome) {
+    case "transport_error":
+      return "the model provider connection or response stream failed before a complete answer arrived";
+    case "incomplete":
+      return "the model provider returned an incomplete response";
+    case "refusal":
+      return "the model provider refused the request";
+    case "capacity_rejected":
+      return "the model provider rejected the request because the context or output capacity was exceeded";
+    case "unsupported":
+      return "the configured profile or request is not supported by the provider";
+    default:
+      return "the model provider did not return a usable final response";
+  }
+}
+
+function parseResultJson(value: string | null): Record<string, unknown> {
+  if (value === null) return {};
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export function explainReviewOutcome(result: NonFrozenReviewResult): string {
+  const detail = parseResultJson(result.cycle.resultJson);
+  const lines: string[] = ["What this means:"];
+  if (result.status === "unconverged") {
+    const accepted = result.reports.filter((report) => report.status === "accepted").length;
+    const missingDetail = Array.isArray(detail.missingSlots)
+      ? detail.missingSlots.filter((slot): slot is number => typeof slot === "number")
+      : [];
+    const missingText =
+      missingDetail.length > 0
+        ? ` Missing/failed/invalid reviewer slots: ${missingDetail.join(", ")}.`
+        : "";
+    lines.push(
+      "  • The review did not converge: at least one reviewer slot still lacked an accepted report after the allowed follow-up rounds.",
+    );
+    lines.push(
+      `  • Accepted reviewer reports: ${accepted} of ${result.reports.length}.${missingText}`,
+    );
+    lines.push(
+      "  • No consolidated draft was frozen and no proposed comments were posted. Reviewer reports and attempts remain recorded for review details and logs.",
+    );
+    lines.push("");
+    lines.push("What to do next:");
+    lines.push(
+      "  • Retry the review. If it keeps failing, check provider availability and the reviewer validation errors in review details or the log.",
+    );
+    return lines.join("\n");
+  }
+
+  const providerDetail = detail.detail;
+  const feedback = typeof detail.feedback === "string" && detail.feedback.trim().length > 0 ? detail.feedback.trim() : undefined;
+  const rounds = typeof detail.rounds === "number" ? detail.rounds : undefined;
+  lines.push("  • A failed status means the review cycle stopped before producing a publishable frozen draft; no proposed comments were posted.");
+  switch (result.reason) {
+    case "synthesis_failed":
+      lines.push(
+        `  • The reviewer reports were accepted, but the coordinator's synthesis model call failed: ${describeProviderOutcome(providerDetail)}.`,
+      );
+      lines.push(
+        "  • No consolidated draft was produced. Accepted reports and attempt details remain recorded.",
+      );
+      lines.push("");
+      lines.push("What to do next:");
+      lines.push(
+        "  • Retry the review. If synthesis keeps failing, check provider connectivity, rate limits and capacity for the configured model.",
+      );
+      break;
+    case "synthesis_invalid":
+      lines.push(
+        `  • The coordinator's synthesis model returned a response that failed validation${typeof providerDetail === "string" && providerDetail.length > 0 ? `: ${providerDetail}` : "."}`,
+      );
+      lines.push(
+        "  • The invalid synthesis was rejected before freezing, so no proposed comments were posted.",
+      );
+      lines.push("");
+      lines.push("What to do next:");
+      lines.push(
+        "  • Retry the review. If it repeats, inspect the validation detail in review details or the log.",
+      );
+      break;
+    case "satisfaction_check_failed":
+      lines.push(
+        `  • The coordinator's satisfaction check did not return a usable final decision: ${describeProviderOutcome(providerDetail)}.`,
+      );
+      lines.push(
+        "  • The satisfaction check is the final quality gate before freezing a draft; because it could not complete, the draft was not frozen or published.",
+      );
+      lines.push(
+        "  • Reviewer and synthesis work remain recorded, but no proposed comments were posted.",
+      );
+      lines.push("");
+      lines.push("What to do next:");
+      lines.push(
+        "  • Retry the review. If this keeps happening, check provider availability, rate limits or logs for the failed satisfaction call.",
+      );
+      break;
+    case "satisfaction_invalid":
+      lines.push(
+        `  • The coordinator's satisfaction check returned a final response that failed validation${typeof providerDetail === "string" && providerDetail.length > 0 ? `: ${providerDetail}` : "."}`,
+      );
+      lines.push(
+        "  • The draft was not frozen or published; the invalid decision was rejected at validation.",
+      );
+      lines.push("");
+      lines.push("What to do next:");
+      lines.push(
+        "  • Retry the review. If it repeats, inspect the validation detail in review details or the log.",
+      );
+      break;
+    case "review_not_satisfied":
+      lines.push(
+        `  • The coordinator ran the allowed follow-up rounds${rounds === undefined ? "" : ` (${rounds})`} but still judged the draft not satisfactory.`,
+      );
+      if (feedback !== undefined) lines.push(`  • Coordinator feedback: ${feedback}`);
+      lines.push(
+        "  • No draft was frozen and no proposed comments were posted; the reviewer/report history remains recorded.",
+      );
+      lines.push("");
+      lines.push("What to do next:");
+      lines.push(
+        "  • Retry after reviewing the feedback, or inspect review details and logs for the unresolved quality gap.",
+      );
+      break;
+  }
+  return lines.join("\n");
+}
 
 function joinBlocks(...blocks: readonly (string | undefined)[]): string {
   return blocks
