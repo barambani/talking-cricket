@@ -1434,7 +1434,7 @@ export class DefaultConversationInterpreter implements ConversationInterpreter {
       typeof parsed.actionKind === "string" && ACTION_KIND_SET.has(parsed.actionKind)
         ? parsed.actionKind
         : undefined;
-    if (actionKind === undefined) {
+    if (actionKind === undefined || actionKind === "none") {
       const inferred = inferReviewAction(input.text, reviewerCount);
       if (inferred !== undefined) return { reply, action: inferred };
       actionKind = "none";
@@ -1444,6 +1444,19 @@ export class DefaultConversationInterpreter implements ConversationInterpreter {
         actionKind = "review_open_prs";
       } else if (actionKind === "review_open_prs" && parsedUrl.includes("/pull/")) {
         actionKind = "review_pr";
+      }
+      if (actionKind === "review_open_prs") {
+        try {
+          parsedUrl = parseRepoUrl(parsedUrl).canonicalUrl;
+        } catch {
+          // Preserve the original URL so execution reports its normal invalid_url error.
+        }
+      } else if (actionKind === "review_pr") {
+        try {
+          parsedUrl = parsePrUrl(parsedUrl).canonicalUrl;
+        } catch {
+          // Preserve the original URL so execution reports its normal invalid_url error.
+        }
       }
     }
     if (

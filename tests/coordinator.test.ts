@@ -1244,3 +1244,50 @@ test("status conversation marks unconfigured credential roles without phantom fa
     assert.ok(!reply.includes("openai unresolved"));
   }, true);
 });
+
+
+test("explicit review request with /pulls URL runs even when model returns actionKind none", async () => {
+  const provider = new FakeProvider(
+    { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+    (request) => {
+      const text = request.messages.at(-1)?.content ?? "";
+      if (text.includes("repo-pulls-url")) {
+        return {
+          kind: "final",
+          text: "{}",
+          parsed: {
+            reply: "Reviewing.",
+            actionKind: "review_open_prs",
+            url: "https://github.com/laserdisc-io/log-effect/pulls",
+          },
+          usage: reportedUsage(1, 1, 0, 2),
+        };
+      }
+      return {
+        kind: "final",
+        text: "{}",
+        parsed: { reply: "I'll review all open PRs.", actionKind: "none" },
+        usage: reportedUsage(1, 1, 0, 2),
+      };
+    },
+  );
+  const interpreter = makeInterpreter(provider);
+  const inferred = await interpreter.interpretIntent({
+    text: "review the prs in https://github.com/laserdisc-io/log-effect/pulls",
+    history: [],
+  });
+  assert.equal(inferred.action.kind, "review_open_prs");
+  assert.equal(
+    inferred.action.kind === "review_open_prs" ? inferred.action.url : undefined,
+    "https://github.com/laserdisc-io/log-effect",
+  );
+  const normalized = await interpreter.interpretIntent({
+    text: "review the prs in https://github.com/laserdisc-io/log-effect/pulls repo-pulls-url",
+    history: [],
+  });
+  assert.equal(normalized.action.kind, "review_open_prs");
+  assert.equal(
+    normalized.action.kind === "review_open_prs" ? normalized.action.url : undefined,
+    "https://github.com/laserdisc-io/log-effect",
+  );
+});

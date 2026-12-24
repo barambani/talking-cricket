@@ -376,8 +376,12 @@ test("parseRepoUrl accepts repository URLs and owner/repo and rejects lookalikes
   });
   assert.equal(parseRepoUrl("laserdisc-io/laserdisc.git").repoFullName, "laserdisc-io/laserdisc");
   assert.equal(parseRepoUrl("https://github.com/laserdisc-io/laserdisc/").repoFullName, "laserdisc-io/laserdisc");
+  assert.equal(parseRepoUrl("https://github.com/laserdisc-io/laserdisc/pulls").canonicalUrl, "https://github.com/laserdisc-io/laserdisc");
+  assert.equal(parseRepoUrl("https://github.com/laserdisc-io/laserdisc/pulls/").canonicalUrl, "https://github.com/laserdisc-io/laserdisc");
+  assert.equal(parseRepoUrl("https://github.com/laserdisc-io/laserdisc/pulls?q=is%3Aopen").canonicalUrl, "https://github.com/laserdisc-io/laserdisc");
   for (const bad of [
     "https://github.com/laserdisc-io/laserdisc/pull/1042",
+    "https://github.com/laserdisc-io/laserdisc/pulls/1042",
     "http://github.com/laserdisc-io/laserdisc",
     "https://github.com.evil.test/laserdisc-io/laserdisc",
     "https://github.com:8443/laserdisc-io/laserdisc",

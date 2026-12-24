@@ -1206,7 +1206,7 @@ export function parseRepoUrl(input: string): ParsedRepoUrl {
     repo = parts[1];
   } else {
     const parsed = parseGitHubUrl(trimmed, "Repository URL");
-    const match = /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(parsed.pathname);
+    const match = /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/pulls)?\/?$/.exec(parsed.pathname);
     if (match === null) {
       throw new GitHubError("invalid_url", "URL must look like https://github.com/<owner>/<repo>");
     }
