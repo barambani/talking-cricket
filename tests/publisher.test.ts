@@ -22,6 +22,7 @@ import {
   reconcileIntent,
   validLineNumbers,
   validateInlineAnchors,
+  validateDraftShape,
   type PublisherGitHub,
   type ReviewDraft,
 } from "../src/publisher.ts";
@@ -73,7 +74,19 @@ function evidence(overrides: Partial<PullEvidence> = {}): PullEvidence {
 function draft(overrides: Partial<ReviewDraft> = {}): ReviewDraft {
   return {
     summary: "Summary",
-    inlineComments: [{ path: "src/a.ts", line: 2, side: "RIGHT", body: "inline" }],
+    inlineComments: [
+      {
+        path: "src/a.ts",
+        line: 2,
+        side: "RIGHT",
+        criticality: "minor",
+        title: "Inline issue",
+        explanation: "This needs a correction.",
+        implications: "The issue remains.",
+        minimalFix: "Apply the smallest correction.",
+      },
+    ],
+    prComments: [],
     complete: true,
     blocking: false,
     ...overrides,
@@ -218,7 +231,7 @@ test("live supervised publish consumes exact confirmation, validates anchors, an
     assert.ok(github.calls[1]?.startsWith("createReview:APPROVE:"));
     assert.ok(github.calls[1]?.includes("talking-cricket-intent:intent-live"));
     assert.equal(
-      validateInlineAnchors([{ path: "src/a.ts", line: 2, side: "RIGHT", body: "ok" }], ev).ok,
+      validateInlineAnchors([{ path: "src/a.ts", line: 2, side: "RIGHT" }], ev).ok,
       true,
     );
   });
@@ -251,7 +264,18 @@ test("publisher fails stale and invalid-anchor posts without fallback", async ()
     assert.ok(!staleGithub.calls.some((call) => call.startsWith("createReview")));
 
     const anchorDraft = draft({
-      inlineComments: [{ path: "src/a.ts", line: 99, side: "RIGHT", body: "bad" }],
+      inlineComments: [
+        {
+          path: "src/a.ts",
+          line: 99,
+          side: "RIGHT",
+          criticality: "minor",
+          title: "Bad anchor",
+          explanation: "Line does not exist.",
+          implications: "Comment cannot anchor.",
+          minimalFix: "Use a valid changed line.",
+        },
+      ],
     });
     const anchorGithub = fakeGithub(evidence());
     const anchorConfirm = createPublishConfirmation(store, {
@@ -525,4 +549,188 @@ test("simple comments and thread actions require confirmations and fail stale po
     assert.equal(dryThread.intent.outcome, "dry_run_noop");
     assert.equal(github.calls.filter((call) => call.includes("thread-2")).length, 0);
   });
+});
+
+
+test("publisher renders PR-level comments as structured Markdown without the draft summary", async () => {
+  await withEnv(async ({ store, cycle, ev }) => {
+    const github = fakeGithub(ev);
+    const prDraft: ReviewDraft = {
+      summary: "HIDDEN DRAFT SUMMARY",
+      inlineComments: [],
+      prComments: [
+        {
+          criticality: "critical",
+          title: "CI check fails",
+          explanation: "The required check fails.",
+          implications: "The PR cannot merge.",
+          minimalFix: "Fix the failing check.",
+        },
+        {
+          criticality: "minor",
+          title: "Flaky test",
+          explanation: "The same test failed intermittently.",
+          implications: "Results are unreliable.",
+          minimalFix: "Stabilize the test.",
+        },
+      ],
+      complete: false,
+      blocking: true,
+    };
+    const confirmation = createPublishConfirmation(store, {
+      cycle,
+      draft: prDraft,
+      actingPrincipal: "1:alice",
+      permittedActions: ["comment"],
+      id: "confirm-pr-comments",
+    });
+    const result = await publishReview({
+      store,
+      github,
+      cycle,
+      draft: prDraft,
+      mode: "live",
+      authority: { kind: "supervised", confirmationId: confirmation.id },
+      permittedActions: ["comment"],
+      actingPrincipal: "1:alice",
+      credentialPointer: "keychain:tc-github#token",
+      intentId: "intent-pr-comments",
+    });
+    assert.equal(result.intent.outcome, "posted");
+    const call = github.calls.find((entry) => entry.startsWith("createReview:")) ?? "";
+    assert.ok(call.includes("**Critical — CI check fails**"));
+    assert.ok(call.includes("**Explanation:**"));
+    assert.ok(call.includes("**If unresolved:**"));
+    assert.ok(call.includes("**Minimal proposed fix:**"));
+    assert.ok(call.includes("---"));
+    assert.ok(call.includes("talking-cricket-intent:intent-pr-comments"));
+    assert.ok(!call.includes("HIDDEN DRAFT SUMMARY"));
+  });
+});
+
+test("publisher maps missing or non-string comment fields to invalid_payload", () => {
+  assert.throws(
+    () =>
+      validateDraftShape({
+        summary: "Summary",
+        inlineComments: [
+          {
+            path: "src/a.ts",
+            line: 2,
+            side: "RIGHT",
+            criticality: "minor",
+            explanation: "Explain",
+            implications: "Impact",
+            minimalFix: "Fix",
+          } as unknown as ReviewDraft["inlineComments"][number],
+        ],
+        prComments: [],
+        complete: true,
+        blocking: false,
+      }),
+    (error: unknown) => error instanceof PublisherError && error.code === "invalid_payload",
+  );
+  assert.throws(
+    () =>
+      validateDraftShape({
+        summary: "Summary",
+        inlineComments: [],
+        prComments: [null as unknown as NonNullable<ReviewDraft["prComments"]>[number]],
+        complete: true,
+        blocking: false,
+      }),
+    (error: unknown) => error instanceof PublisherError && error.code === "invalid_payload",
+  );
+});
+
+test("publisher rejects malformed PR-level comments before posting", () => {
+  assert.throws(
+    () =>
+      validateDraftShape({
+        summary: "Summary",
+        inlineComments: [],
+        prComments: [
+          {
+            criticality: "minor",
+            title: "",
+            explanation: "Missing title",
+            implications: "Impact",
+            minimalFix: "Fix",
+          },
+        ],
+        complete: true,
+        blocking: false,
+      }),
+    (error: unknown) => error instanceof PublisherError && error.code === "invalid_payload",
+  );
+});
+
+
+test("publisher validates a legacy partial draft without prComments as invalid payload", () => {
+  assert.throws(
+    () =>
+      validateDraftShape({
+        summary: "Summary",
+        inlineComments: [
+          {
+            path: "",
+            line: 0,
+            side: "RIGHT",
+            criticality: "minor",
+            title: "T",
+            explanation: "E",
+            implications: "I",
+            minimalFix: "F",
+          },
+        ],
+        complete: true,
+        blocking: false,
+      } as unknown as ReviewDraft),
+    (error: unknown) => error instanceof PublisherError && error.code === "invalid_payload",
+  );
+});
+
+
+test("publisher rejects missing or non-array prComments with invalid_payload", () => {
+  const validInline = {
+    path: "src/a.ts",
+    line: 2,
+    side: "RIGHT",
+    criticality: "minor",
+    title: "T",
+    explanation: "E",
+    implications: "I",
+    minimalFix: "F",
+  };
+  for (const prComments of [undefined, { bad: true }]) {
+    assert.throws(
+      () =>
+        validateDraftShape({
+          summary: "Summary",
+          inlineComments: [validInline],
+          prComments,
+          complete: true,
+          blocking: false,
+        } as unknown as ReviewDraft),
+      (error: unknown) => error instanceof PublisherError && error.code === "invalid_payload",
+    );
+  }
+});
+
+
+test("publisher rejects non-array inlineComments cleanly", () => {
+  for (const draft of [
+    { summary: "Summary", prComments: [], inlineComments: {}, complete: true, blocking: false },
+  ]) {
+    assert.throws(
+      () => validateDraftShape(draft as unknown as ReviewDraft),
+      (error: unknown) => error instanceof PublisherError && error.code === "invalid_payload",
+    );
+  }
+});
+
+
+test("empty inline comment list validates without requiring complete file listing", () => {
+  const check = validateInlineAnchors([], { ...evidence(), filesComplete: false });
+  assert.deepEqual(check, { ok: true });
 });

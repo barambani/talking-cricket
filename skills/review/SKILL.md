@@ -15,7 +15,16 @@ Review the exact change requested. Use authorised evidence only. The reviewer ke
 4. **Select rules.** Apply the shared method to every review. Verified requirements remain mandatory. Ask the coordinator to clarify unresolved profile choices. An answer can select checks without proving ownership or authorising a new review. Separate provider usage from assessment policy.
 5. **Account for evidence.** Verify pagination, relevant authors, edits, replies, resolved threads and obsolete anchors. Record which evidence is absent, partial, inconsistent or inaccessible. A complete empty result differs from an unavailable read. Keep previous conclusions outside any required independent pass.
 
+## Review CI and check evidence
+
+* Read the CI check-run and commit-status evidence for the reviewed head SHA before declaring an assessment. A failed, timed-out, action-required or stale check on the reviewed head is a finding, even when the diff looks like a harmless version bump. A pending check or unavailable CI data is a verification gap, not a clean result.
+* Identify the failing check names and use their annotations, output and failed-job log excerpts to determine the failure reason. Distinguish root failures from checks that were cancelled only because another job failed; group cascading cancellations under the same root cause instead of producing one finding per cancelled job.
+* Explain the actual observed failure reason, not merely "CI is red". If annotations/logs say only "Process completed with exit code 1" or the log is unavailable, state that limitation explicitly, record it as an evidence gap, and do not invent the cause.
+* Propose a finding with the required criticality, explanation, implications and minimal proposed fix. A failed merged-gating/required check is normally `critical`; a non-gating or external check is normally `important` or `medium` depending on impact. If the failure maps to a changed line, qualify for an inline comment; otherwise propose a PR-level comment (no changed-line anchor). Do not attach an unrelated line just to make it inline.
+
 ## Investigate before drafting
+
+You own the investigation in this phase. Do not write a finding, comment or fix that delegates investigation to the developer or reader—e.g. asking them to investigate a root cause, reproduce a failure to discover the cause, triage it, or determine whether a suspected cause is real. A concrete code fix may still say “Check whether the input is empty before parsing.” Use the pinned evidence to reach a conclusion and state the concrete fix; when the evidence cannot establish the cause, record an explicit gap instead of delegating the investigation or guessing an attribution. This applies especially to CI failures: analyse the logs, annotations and changed code before attributing the failure, and do not ask for a rerun to find out what happened.
 
 * Read every changed hunk. Trace altered contracts to entry points, callers, consumers, configuration, migration, tests and operational guidance. Map every changed file and affected path to evidence or a specific gap. Check nearby alternatives and relevant precedent at the pinned revision.
 * Make a second sweep from caller expectations independently of patch order and initial findings. Cover success, boundaries, failures, recovery and compatibility. Use an independent challenge for material runtime risk where the review requires it. Record the actual reviewer or pass and missing independence evidence. A reread in the same context does not establish a fresh assessment.
@@ -38,21 +47,28 @@ Review the exact change requested. Use authorised evidence only. The reviewer ke
 
 ## Assess and hand off
 
-| Label | Use when | Priority |
-| --- | --- | --- |
-| Important | A verified production path needs correction, even for a small or silent failure. Identify the trigger and consequence. | P1 for demonstrated material production impact, otherwise P2. Blocks merge. |
-| Medium | Another supported workflow has a confirmed defect. | P2. Blocks when it violates a required contract or acceptance criterion. Give the basis for any nonblocking disposition. |
-| Nice to have | A concrete optional improvement benefits a supported workflow. | Optional |
-| Nitpick | A small language, naming or style change has a specific correction. | Optional |
+Use this five-point criticality scale for every confirmed finding. The reviewer proposes the criticality; the coordinator re-evaluates it against all accepted reviewer reports and may change it after consolidation.
 
-P1 requires a reproduction, applicable operational evidence or authoritative version-specific semantics traced to the failing path. Missing assurance has no defect priority.
+| Criticality | Use when |
+| --- | --- |
+| `critical` | A severe verified defect: security issue, data loss, outage, or merge-blocking failure. Identify the trigger and consequence. |
+| `important` | A verified defect with significant production or workflow impact that needs correction. |
+| `medium` | A confirmed defect with bounded impact or violation of a required contract or acceptance criterion. |
+| `minor` | A local correctness, maintainability or low-impact fix with a specific correction. |
+| `nitpick` | Optional polish, naming, style or language improvement (nice to have / nitpick). |
+
+A finding requires evidence. Missing assurance has no defect criticality; record it as a gap instead. If `assessment` is `incomplete`, `gaps` must contain at least one non-empty string naming the missing check or unavailable evidence; if `assessment` is `complete`, `gaps` must be empty.
+
+For every finding include: stable ID, proposed criticality, title, explanation (what is wrong and why, detailed without being verbose), implications if unresolved, minimal proposed fix (smallest concrete state-of-the-art correction and proportionate check), and supporting evidence. Include `path`, `side` and `line` only when the finding can be anchored to a changed line; otherwise explain the location in evidence and leave inline anchoring to the coordinator.
 
 Record findings and completeness independently. Preserve confirmed findings even when a check is blocked. For each required obligation, supply evidence, justify inapplicability or state the gap and affected conclusion. Apply the following verdicts in order.
 
-1. **Changes required** when any confirmed blocker exists. Retain outstanding gaps.
-2. **Review incomplete** when no blocker is known and a material check remains open.
+1. **Changes required** when any confirmed critical finding exists. Retain outstanding gaps.
+2. **Review incomplete** when no critical finding is known and a material check remains open.
 3. **No blocking findings** otherwise. Only a complete assessment without findings is clean.
+
+When the coordinator sends a follow-up request, you receive your own previous report and the coordinator's feedback (never another reviewer's report). Re-examine the pinned evidence as requested, address every point, and return a complete revised report matching the reviewer schema. Keep your independent assessment; do not simply agree or copy the feedback.
 
 In a harness, submit the private evaluation using its declared schema. The coordinator combines results only after every required reviewer has supplied a validated evaluation for that cycle. Never count an execution failure as a report. Retain every source, gap and unresolved disagreement through synthesis. Never expose a peer’s private work to another reviewer.
 
-For PR comment previews, use the [draft format](references/inline-drafts.md). Keep the evidence record separate from the preview. For a requested report or local diff, present findings first with stable IDs, locations, evidence, minimal fixes and verification limits. For a readiness request, use the [final-diff handoff](../shared/final-diff-readiness-contract.md). An overlay contributes evidence to the same review.
+For proposed inline comments, use the [draft format](references/inline-drafts.md). Keep the evidence record separate from the preview. For a requested report or local diff, present findings first with stable IDs, locations, criticality, explanation, implications, minimal fixes and verification limits. For a readiness request, use the [final-diff handoff](../shared/final-diff-readiness-contract.md). An overlay contributes evidence to the same review.

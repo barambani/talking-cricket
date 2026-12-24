@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import type { Config, CredentialPointer, CredentialRole } from "./config.ts";
-import { errorLogFields, NOOP_LOGGER, type Logger } from "./log.ts";
+import { NOOP_LOGGER, type Logger } from "./log.ts";
 
 export const SECRET_LOOKUP_TIMEOUT_MS = 10_000;
 export const SECRET_STDOUT_LIMIT_BYTES = 1024 * 1024;

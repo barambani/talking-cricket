@@ -18,6 +18,7 @@ export const REQUIRED_SKILL_FILES = [
   "skills/review/references/review-risk-checks.md",
   "skills/review/references/runtime-protocol-review-lenses.md",
   "skills/review/references/scala-review-lenses.md",
+  "skills/coordinator/SKILL.md",
   "skills/overlays/runtime-config/SKILL.md",
   "skills/overlays/skills-audit/SKILL.md",
   "skills/shared/final-diff-readiness-contract.md",
@@ -73,6 +74,12 @@ export async function loadSkillBundle(root: string): Promise<SkillBundle> {
   };
 }
 
+export function coordinatorInstructions(bundle: SkillBundle): string {
+  const text = bundle.resources["skills/coordinator/SKILL.md"];
+  if (text === undefined) throw new SkillBundleError(["skills/coordinator/SKILL.md"]);
+  return text;
+}
+
 export function reviewInstructions(bundle: SkillBundle): string {
   const extras = [
     "skills/review/references/inline-drafts.md",
@@ -81,6 +88,11 @@ export function reviewInstructions(bundle: SkillBundle): string {
     "skills/review/references/scala-review-lenses.md",
     "skills/overlays/runtime-config/SKILL.md",
     "skills/overlays/skills-audit/SKILL.md",
+    "skills/shared/final-diff-readiness-contract.md",
+    "skills/shared/pylance-session-contract.md",
+    "skills/shared/runtime-config-pass.md",
+    "skills/shared/scala-fp-defaults.md",
+    "skills/shared/skill-context-budget-contract.md",
   ]
     .map((path) => bundle.resources[path])
     .filter((text): text is string => text !== undefined)

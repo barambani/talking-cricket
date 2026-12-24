@@ -20,7 +20,17 @@ export interface CreateLoggerOptions {
 
 const levelOrder: Record<LogLevel, number> = { debug: 0, info: 1, warn: 2, error: 3 };
 const sensitiveKeyPattern =
-  /secret|token|password|authorization|api[_-]?key|private|credential/i;
+  /secret|password|authorization|api[_-]?key|private|credential/i;
+
+const tokenUsageKeyPattern =
+  /^(?:(?:input|output|prompt|completion|total|reasoning|cached)[_-]?tokens?|token[_-]?(?:count|limit|estimate))$/i;
+
+function isSensitiveKey(key: string, value: unknown): boolean {
+  if (sensitiveKeyPattern.test(key)) return true;
+  if (!key.toLowerCase().includes("token")) return false;
+  if ((typeof value === "number" || value === null) && tokenUsageKeyPattern.test(key)) return false;
+  return true;
+}
 const bearerPattern = /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi;
 const tokenPattern =
   /\b(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]+|sk-[A-Za-z0-9_-]{10,})\b/g;
@@ -43,16 +53,21 @@ function sanitizeString(value: string): string {
   return cleaned.replace(bearerPattern, "Bearer [redacted]").replace(tokenPattern, "[redacted]");
 }
 
+function readErrorField(error: Error, key: string): unknown {
+  if (!(key in error)) return undefined;
+  const value: unknown = Reflect.get(error, key);
+  return value;
+}
+
 function sanitizeValue(value: unknown, depth: number): unknown {
   if (value === null || value === undefined) return value;
   if (typeof value === "string") return sanitizeString(value);
   if (typeof value === "number" || typeof value === "boolean") return value;
   if (value instanceof Error) {
+    const code = readErrorField(value, "code");
     return {
       name: value.name,
-      ...("code" in value && typeof (value as { code?: unknown }).code === "string"
-        ? { code: (value as { code: string }).code }
-        : {}),
+      ...(typeof code === "string" ? { code } : {}),
       message: sanitizeString(value.message),
     };
   }
@@ -64,8 +79,8 @@ function sanitizeValue(value: unknown, depth: number): unknown {
   }
   if (typeof value === "object") {
     const result: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-      result[key] = sensitiveKeyPattern.test(key)
+    for (const [key, entry] of Object.entries(value)) {
+      result[key] = isSensitiveKey(key, entry)
         ? "[redacted]"
         : sanitizeValue(entry, depth + 1);
     }
@@ -76,18 +91,12 @@ function sanitizeValue(value: unknown, depth: number): unknown {
 
 export function errorLogFields(error: unknown): Record<string, unknown> {
   if (error instanceof Error) {
-    const code =
-      "code" in error && typeof (error as { code?: unknown }).code === "string"
-        ? (error as { code: string }).code
-        : undefined;
-    const status =
-      "status" in error && typeof (error as { status?: unknown }).status === "number"
-        ? (error as { status: number }).status
-        : undefined;
+    const code = readErrorField(error, "code");
+    const status = readErrorField(error, "status");
     return {
       errorName: error.name,
-      ...(code === undefined ? {} : { errorCode: code }),
-      ...(status === undefined ? {} : { errorStatus: status }),
+      ...(typeof code === "string" ? { errorCode: code } : {}),
+      ...(typeof status === "number" ? { errorStatus: status } : {}),
       errorMessage: sanitizeString(error.message),
     };
   }

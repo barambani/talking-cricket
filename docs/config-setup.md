@@ -107,6 +107,21 @@ node src/main.ts status
 
 Add `--dry-run` to record intended GitHub writes as no-ops without making remote writes. Dry-run is fixed for that process lifetime; restart without the flag to change it.
 
+## GitHub fine-grained PAT permissions
+
+Talking Cricket needs a fine-grained personal access token scoped to the reviewed repositories:
+
+- **Pull requests:** Read and write — read PRs/reviews and submit reviews or replies.
+- **Contents:** Read — read files at pinned refs.
+- **Metadata:** Read — mandatory baseline.
+- **Issues:** Read and write — read/post PR conversation comments.
+- **Checks:** Read — read check runs and annotations.
+- **Commit statuses:** Read — read legacy commit statuses.
+- **Actions:** Read — download failed job logs to identify CI failure reasons.
+- **Members (organization):** Read — only if team-based watch matching is required.
+
+Without Checks/Commit statuses read, CI evidence is recorded as unavailable. Without Actions read, annotations still work but failed-job log excerpts are marked unavailable. Do not grant Administration, Workflows, Packages, Pages, Projects, Webhooks, Secrets, Deployments or merge permissions.
+
 ## Logging and triage
 
 Every application instance writes structured JSON-lines logs to `talking-cricket.log` beside `workflow.sqlite` (default `~/.talking-cricket/agent/talking-cricket.log`). `status` prints the active `logPath`. Set detail with `--log-level debug` or `TALKING_CRICKET_LOG_LEVEL=debug`; levels are `debug`, `info`, `warn`, `error`.

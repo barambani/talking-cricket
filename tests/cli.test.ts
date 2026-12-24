@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { PassThrough } from "node:stream";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli, type CliIO } from "../src/cli.ts";
@@ -115,4 +116,108 @@ test("cli probe command records outcome and maps pass/fail exit codes", async ()
     createApp: async () => fakeApp,
   });
   assert.equal(codeFail, 4);
+});
+
+
+test("cli review confirmation exposes both inline and PR-level comment counts", async () => {
+  const ioState = fakeIO();
+  const prComment = {
+    criticality: "critical",
+    title: "CI",
+    explanation: "Fail",
+    implications: "Blocked",
+    minimalFix: "Fix",
+  };
+  const frozen = {
+    status: "frozen",
+    cycle: { id: "cycle-cli", repoFullName: "acme/widget", prNumber: 7 },
+    reports: [],
+    result: {
+      summary: "Summary",
+      prTitle: "Fix",
+      inlineComments: [],
+      prComments: [prComment, prComment],
+      complete: true,
+      blocking: true,
+      verdict: "comment",
+    },
+  };
+  const fakeApp = {
+    dryRun: false,
+    async review() {
+      return frozen;
+    },
+    async prepareSupervisedPublish(_cycle: unknown, draft: unknown) {
+      return { draft, payloadDigest: "digest-cli" };
+    },
+    async publishSupervised() {
+      return { outcome: "posted" };
+    },
+    close() {},
+  } as unknown as App;
+  const code = await runCli(["review", "https://github.com/acme/widget/pull/7"], {
+    io: ioState.io,
+    createApp: async () => fakeApp,
+  });
+  assert.equal(code, 4);
+  const firstOutput = JSON.parse(
+    ioState.out.find((chunk) => chunk.includes('"cycleId"')) ?? "{}",
+  ) as { prCommentCount?: number; inlineCommentCount?: number };
+  assert.equal(firstOutput.prCommentCount, 2);
+  assert.equal(firstOutput.inlineCommentCount, 0);
+});
+
+
+test("cli tui forwards injected input and output streams", async () => {
+  const input = new PassThrough() as unknown as NodeJS.ReadStream;
+  const output = new PassThrough() as unknown as NodeJS.WriteStream;
+  (input as unknown as { isTTY: boolean }).isTTY = false;
+  (output as unknown as { isTTY: boolean; columns: number }).isTTY = false;
+  (output as unknown as { columns: number }).columns = 80;
+  let printed = "";
+  output.on("data", (chunk: Buffer) => {
+    printed += chunk.toString("utf8");
+  });
+  const app = {
+    status: () => ({
+      ownerSession: "owner",
+      configGeneration: 1,
+      modelProfile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      dryRun: true,
+      credentialStatus: [],
+      watches: [],
+      activations: [],
+      unresolvedWriteIntents: [],
+      modelCallCount: 0,
+    }),
+    subscribeActivity: () => () => {},
+    createConversation: async () => ({
+      handleMessage: async (text: string) => `Reply: ${text}`,
+    }),
+    close() {},
+  } as unknown as App;
+  const io: CliIO = {
+    input,
+    output,
+    write() {},
+    writeError() {},
+    question: async () => "no",
+  };
+  const running = runCli(["tui"], {
+    io,
+    createApp: async () => app,
+  });
+  setImmediate(() => (input as unknown as PassThrough).write("hello\nexit\n"));
+  assert.equal(await running, 0);
+  assert.ok(printed.includes("Talking Cricket 0.1.0"));
+  assert.ok(printed.includes("Reply: hello"));
+});
+
+
+test("cli tui rejects IO without input/output streams instead of using process stdio", async () => {
+  const io = fakeIO();
+  const app = { close() {} } as unknown as App;
+  const code = await runCli(["tui"], { io: io.io, createApp: async () => app });
+  assert.equal(code, 2);
+  assert.ok(io.err.join("").includes("tui requires input and output streams"));
 });

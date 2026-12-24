@@ -1,7 +1,16 @@
+import { isRecord } from "./json.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type { CycleRecord, Store, WriteIntentMode, WriteIntentRecord } from "./store.ts";
 import { GitHubError, type InlineDraft, type MarkerMatch, type PullEvidence } from "./github.ts";
 import { NOOP_LOGGER, type Logger } from "./log.ts";
+import {
+  COMMENT_TEXT_FIELDS,
+  isCriticality,
+  isNonEmptyCommentText,
+  renderCommentBody,
+  type ProposedInlineComment,
+  type ProposedPrComment,
+} from "./findings.ts";
 
 export interface PublisherGitHub {
   fetchEvidence(owner: string, repo: string, number: number): Promise<PullEvidence>;
@@ -39,8 +48,9 @@ export interface PublisherGitHub {
 }
 
 export interface ReviewDraft {
-  readonly summary: string;
-  readonly inlineComments: readonly InlineDraft[];
+  readonly summary?: string;
+  readonly inlineComments: readonly ProposedInlineComment[];
+  readonly prComments: readonly ProposedPrComment[];
   readonly complete: boolean;
   readonly blocking: boolean;
 }
@@ -72,8 +82,8 @@ export class PublisherError extends Error {
 
 export interface ReviewPayload {
   readonly event: "COMMENT" | "APPROVE";
-  readonly summary: string;
-  readonly inlineComments: readonly InlineDraft[];
+  readonly inlineComments: readonly ProposedInlineComment[];
+  readonly prComments: readonly ProposedPrComment[];
 }
 
 export interface TargetRef {
@@ -120,24 +130,46 @@ export function reviewPayload(
 ): ReviewPayload {
   return {
     event: buildEvent(draft, permittedActions),
-    summary: draft.summary,
     inlineComments: draft.inlineComments,
+    prComments: draft.prComments,
   };
 }
 
+function invalidCommentFields(comment: unknown): boolean {
+  if (!isRecord(comment) || !isCriticality(comment.criticality)) return true;
+  return COMMENT_TEXT_FIELDS.some((key) => !isNonEmptyCommentText(comment[key]));
+}
+
 export function validateDraftShape(draft: ReviewDraft): void {
-  if (draft.summary.trim().length === 0) {
-    throw new PublisherError("invalid_payload", "review summary is empty");
+  if (!Array.isArray(draft.prComments)) {
+    throw new PublisherError("invalid_payload", "prComments must be an array");
   }
-  for (const comment of draft.inlineComments) {
+  if (!Array.isArray(draft.inlineComments)) {
+    throw new PublisherError("invalid_payload", "inlineComments must be an array");
+  }
+  for (const comment of draft.prComments) {
+    if (invalidCommentFields(comment)) {
+      throw new PublisherError(
+        "invalid_payload",
+        "PR comment requires criticality/title/explanation/implications/minimalFix",
+      );
+    }
+  }
+  for (const rawComment of draft.inlineComments) {
     if (
-      comment.path.trim().length === 0 ||
-      !Number.isInteger(comment.line) ||
-      comment.line <= 0 ||
-      (comment.side !== "RIGHT" && comment.side !== "LEFT") ||
-      comment.body.trim().length === 0
+      !isRecord(rawComment) ||
+      typeof rawComment.path !== "string" ||
+      rawComment.path.trim().length === 0 ||
+      typeof rawComment.line !== "number" ||
+      !Number.isInteger(rawComment.line) ||
+      rawComment.line <= 0 ||
+      (rawComment.side !== "RIGHT" && rawComment.side !== "LEFT") ||
+      invalidCommentFields(rawComment)
     ) {
-      throw new PublisherError("invalid_payload", "inline comment has invalid path/line/side/body");
+      throw new PublisherError(
+        "invalid_payload",
+        "inline comment requires path/line/side and criticality/title/explanation/implications/minimalFix",
+      );
     }
   }
 }
@@ -392,9 +424,10 @@ export function validLineNumbers(patch: string, side: "LEFT" | "RIGHT"): Readonl
 }
 
 export function validateInlineAnchors(
-  comments: readonly InlineDraft[],
+  comments: readonly { readonly path: string; readonly line: number; readonly side: "RIGHT" | "LEFT" }[],
   evidence: PullEvidence,
 ): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  if (comments.length === 0) return { ok: true };
   if (!evidence.filesComplete) return { ok: false, reason: "files_incomplete" };
   const files = new Map(evidence.files.map((file) => [file.filename, file]));
   for (const comment of comments) {
@@ -535,6 +568,11 @@ async function dispatchReviewIntent(input: {
     return { intent: input.store.updateWriteIntentOutcome(input.intent.id, "failed"), reason };
   }
   try {
+    const prBodies = input.payload.prComments.map((comment) => renderCommentBody(comment));
+    const body =
+      prBodies.length === 0
+        ? input.marker
+        : withMarker(prBodies.join("\n\n---\n\n"), input.marker);
     const result = await input.github.createReview(
       input.target.owner,
       input.target.repo,
@@ -542,10 +580,12 @@ async function dispatchReviewIntent(input: {
       {
         commitId: input.cycle.headSha,
         event: input.payload.event,
-        body: withMarker(input.payload.summary, input.marker),
+        body,
         comments: input.payload.inlineComments.map((comment) => ({
-          ...comment,
-          body: withMarker(comment.body, input.marker),
+          path: comment.path,
+          line: comment.line,
+          side: comment.side,
+          body: withMarker(renderCommentBody(comment), input.marker),
         })),
       },
     );

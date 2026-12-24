@@ -18,6 +18,12 @@ test("logger emits bounded JSON lines, filters levels, supports child context an
     authorization: "Bearer abc.def",
     password: "hunter2",
     message: "Bearer sk-1234567890abcdef and ghp_abcdefghijklmnop",
+    inputTokens: 123,
+    outputTokens: 45,
+    tokens: "secret-plain-tokens",
+    access_tokens: "secret-access-tokens",
+    refresh_tokens: "secret-refresh-tokens",
+    total_tokens_used: "secret-total-usage",
     nested: { apiKey: "sk-abcdefghijklmnop", count: 2 },
   });
   logger.child({ scope: "child", credentialPointer: "keychain:svc#acct" }).warn("child.warn", {
@@ -30,6 +36,12 @@ test("logger emits bounded JSON lines, filters levels, supports child context an
   assert.equal(first.authorization, "[redacted]");
   assert.equal(first.password, "[redacted]");
   assert.equal(first.message, "Bearer [redacted] and [redacted]");
+  assert.equal(first.inputTokens, 123);
+  assert.equal(first.outputTokens, 45);
+  assert.equal(first.tokens, "[redacted]");
+  assert.equal(first.access_tokens, "[redacted]");
+  assert.equal(first.refresh_tokens, "[redacted]");
+  assert.equal(first.total_tokens_used, "[redacted]");
   assert.deepEqual(first.nested, { apiKey: "[redacted]", count: 2 });
   const second = JSON.parse(lines[1] ?? "{}") as Record<string, unknown>;
   assert.equal(second.scope, "child");

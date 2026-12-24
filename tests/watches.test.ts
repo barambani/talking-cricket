@@ -292,3 +292,45 @@ test("pollOnce claims matching PR event once and respects unevaluable team membe
     assert.equal(store.getPrWatermark(watch.activation.id, "acme/widget", 0, "open_pulls")?.stream, "open_pulls");
   });
 });
+
+
+test("watch proposals reject degenerate repository segments", async () => {
+  await withStore((store) => {
+    const manager = new WatchManager(store);
+    for (const repo of ["../x", "a/..", "./b", "a/."]) {
+      assert.throws(
+        () =>
+          manager.createProposal({
+            repos: [repo],
+            predicate: { kind: "requested_reviewer" },
+            permittedActions: ["comment"],
+            provenanceText: "test",
+          }),
+        (error: unknown) => error instanceof WatchError && error.code === "watch_invalid",
+      );
+    }
+  });
+});
+
+
+test("corrupt stored watch JSON raises WatchError instead of SyntaxError", () => {
+  const corruptStore = {
+    listWatches: () => [
+      {
+        id: "w1",
+        version: 1,
+        reposJson: "{",
+        predicateJson: "{}",
+        permittedActionsJson: "[]",
+        provenanceJson: "{}",
+        state: "active",
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
+  } as unknown as Store;
+  assert.throws(
+    () => new WatchManager(corruptStore).list(),
+    (error: unknown) => error instanceof WatchError && error.code === "watch_invalid",
+  );
+});

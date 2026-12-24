@@ -697,6 +697,37 @@ export class Store {
     }
   }
 
+  replaceReviewerReport(
+    cycleId: string,
+    slot: number,
+    status: string,
+    reportJson: string,
+    usageJson: string,
+  ): ReviewerReportRecord {
+    this.requireLease();
+    const existing = this.db
+      .prepare("SELECT id FROM reviewer_reports WHERE cycle_id = ? AND slot = ?")
+      .get(cycleId, slot) as { id?: number } | undefined;
+    if (existing?.id === undefined) {
+      throw new StoreError("store_not_found", `reviewer report cycle ${cycleId} slot ${slot}`);
+    }
+    const now = this.now();
+    this.db
+      .prepare(
+        "UPDATE reviewer_reports SET status = ?, report_json = ?, usage_json = ?, created_at = ? WHERE cycle_id = ? AND slot = ?",
+      )
+      .run(status, reportJson, usageJson, now, cycleId, slot);
+    return {
+      id: existing.id,
+      cycleId,
+      slot,
+      status,
+      reportJson,
+      usageJson,
+      createdAt: now,
+    };
+  }
+
   listReviewerReports(cycleId: string): readonly ReviewerReportRecord[] {
     const rows = this.db
       .prepare("SELECT * FROM reviewer_reports WHERE cycle_id = ? ORDER BY slot")

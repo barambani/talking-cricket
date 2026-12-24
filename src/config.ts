@@ -1,8 +1,19 @@
+import { isRecord } from "./json.ts";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 export const SCHEMA_VERSION = 1 as const;
+export const MAX_REVIEWER_COUNT = 16;
+
+export function isValidReviewerCount(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= 1 &&
+    value <= MAX_REVIEWER_COUNT
+  );
+}
 export const DEFAULT_CONFIG_PATH = join(homedir(), ".talking-cricket", "agent", "config.json");
 
 export type ProviderId = "openai" | "opencode-go";
@@ -122,10 +133,6 @@ const efforts = new Set<Effort>(["low", "medium", "high", "xhigh", "max"]);
 const unsafeControl = /[\u0000-\u001f\u007f]/;
 const passEntryPattern = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const keychainTextPattern = /^[^\s].*$/;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function isPositiveInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0;
@@ -500,10 +507,14 @@ export function validateConfig(
 
   const secretStores = parseSecretStores(raw.secret_stores, diagnostics);
   const credentials = parseCredentials(raw.credentials, secretStores, diagnostics);
-  const reviewerCount = raw.reviewer_count ?? 3;
-  if (!isPositiveInteger(reviewerCount)) {
+  const reviewerCount = raw.reviewer_count === undefined ? 3 : raw.reviewer_count;
+  if (!isValidReviewerCount(reviewerCount)) {
     diagnostics.push(
-      diagnostic("config_invalid", "reviewer_count", "reviewer_count must be a positive integer."),
+      diagnostic(
+        "config_invalid",
+        "reviewer_count",
+        `reviewer_count must be a positive integer no greater than ${MAX_REVIEWER_COUNT}.`,
+      ),
     );
   }
   const polling = parsePolling(raw.polling, diagnostics);

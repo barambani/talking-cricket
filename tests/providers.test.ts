@@ -31,7 +31,12 @@ test("OpenAI Responses adapter sends stateless context, effort and strict schema
       output: [
         { type: "message", content: [{ type: "output_text", text: "{\"ok\":true}" }] },
       ],
-      usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 },
+      usage: {
+        input_tokens: 20,
+        output_tokens: 5,
+        total_tokens: 25,
+        output_tokens_details: { reasoning_tokens: 3 },
+      },
     });
   };
   const provider = new OpenAIResponsesProvider(
@@ -52,6 +57,7 @@ test("OpenAI Responses adapter sends stateless context, effort and strict schema
   if (result.kind === "final") {
     assert.deepEqual(result.parsed, { ok: true });
     assert.equal(result.usage.input, 20);
+    assert.equal(result.usage.reasoning, 3);
     assert.equal(result.usage.source, "reported");
   }
   const body = JSON.parse(String(captured?.init?.body)) as Record<string, unknown>;
@@ -230,4 +236,356 @@ test("completeGuarded compacts older messages and rejects indivisible oversized 
   );
   assert.equal(rejected.kind, "capacity_rejected");
   assert.equal(called, false);
+});
+
+test("OpenAI Responses streaming emits reasoning/text deltas and final usage", async () => {
+  const deltas: Array<{ kind: string; text: string }> = [];
+  let capturedBody: Record<string, unknown> | undefined;
+  const sse = [
+    `data: ${JSON.stringify({ type: "response.reasoning_summary_text.delta", delta: "think " })}`,
+    "",
+    `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "{\"ok\":" })}`,
+    "",
+    `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "true}" })}`,
+    "",
+    `data: ${JSON.stringify({ type: "response.completed", response: { id: "resp-stream", status: "completed", usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15, output_tokens_details: { reasoning_tokens: 7 } } } })}`,
+    "",
+    "data: [DONE]",
+    "",
+  ].join("\n");
+  const fetchImpl: FetchLike = async (_url, init) => {
+    capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const provider = new OpenAIResponsesProvider(
+    { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+    fetchImpl,
+  );
+  const result = await provider.complete(
+    {
+      profile: { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+      system: "system",
+      messages: [{ role: "user", content: "hi" }],
+      jsonSchema: { type: "object" },
+    },
+    "sk-test",
+    "session-1",
+    { onDelta: (delta) => deltas.push(delta) },
+  );
+  assert.equal(capturedBody?.stream, true);
+  assert.deepEqual(deltas, [
+    { kind: "reasoning", text: "think " },
+    { kind: "text", text: "{\"ok\":" },
+    { kind: "text", text: "true}" },
+  ]);
+  assert.equal(result.kind, "final");
+  if (result.kind === "final") {
+    assert.deepEqual(result.parsed, { ok: true });
+    assert.equal(result.usage.input, 10);
+    assert.equal(result.usage.reasoning, 7);
+  }
+});
+
+test("opencode-go streaming emits reasoning/content deltas, finish reason and usage", async () => {
+  const deltas: Array<{ kind: string; text: string }> = [];
+  let capturedBody: Record<string, unknown> | undefined;
+  const sse = [
+    `data: ${JSON.stringify({ id: "oc-stream", error: null, choices: [{ delta: { reasoning_content: "plan " } }] })}`,
+    "",
+    `data: ${JSON.stringify({ id: "oc-stream", choices: [{ delta: { content: "{\"ok\":" } }] })}`,
+    "",
+    `data: ${JSON.stringify({ id: "oc-stream", choices: [{ delta: { content: "true}" }, finish_reason: "stop" }] })}`,
+    "",
+    `data: ${JSON.stringify({ id: "oc-stream", choices: [], usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 } })}`,
+    "",
+    "data: [DONE]",
+    "",
+  ].join("\n");
+  const fetchImpl: FetchLike = async (_url, init) => {
+    capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const provider = new OpenCodeGoProvider(
+    { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+    fetchImpl,
+  );
+  const result = await provider.complete(
+    {
+      profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      system: "system",
+      messages: [{ role: "user", content: "hi" }],
+      jsonSchema: { type: "object" },
+    },
+    "oc-test",
+    "session-stream",
+    { onDelta: (delta) => deltas.push(delta) },
+  );
+  assert.equal(capturedBody?.stream, true);
+  assert.deepEqual(capturedBody?.stream_options, { include_usage: true });
+  assert.deepEqual(deltas, [
+    { kind: "reasoning", text: "plan " },
+    { kind: "text", text: "{\"ok\":" },
+    { kind: "text", text: "true}" },
+  ]);
+  assert.equal(result.kind, "final");
+  if (result.kind === "final") {
+    assert.deepEqual(result.parsed, { ok: true });
+    assert.equal(result.usage.input, 12);
+  }
+});
+
+
+test("SSE parser handles CRLF split across transport chunks", async () => {
+  const encoder = new TextEncoder();
+  const chunks = [
+    `data: ${JSON.stringify({ type: "response.output_text.delta", delta: '{"ok":' })}\r\n\r`,
+    "\ndata: " + JSON.stringify({ type: "response.completed", response: { id: "r", status: "completed", usage: { input_tokens: 2, output_tokens: 1, total_tokens: 3 } } }) + "\r\n\r\n",
+    "data: [DONE]\r\n\r\n",
+  ];
+  const fetchImpl: FetchLike = async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+        controller.close();
+      },
+    });
+    return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+  };
+  const provider = new OpenAIResponsesProvider(
+    { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+    fetchImpl,
+  );
+  const result = await provider.complete(
+    {
+      profile: { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+      system: "system",
+      messages: [{ role: "user", content: "hi" }],
+      jsonSchema: { type: "object" },
+    },
+    "sk-test",
+    "session-crlf",
+    { onDelta: () => {} },
+  );
+  // Delta text is intentionally not valid JSON, so the final outcome is incomplete,
+  // but it must be derived from the parsed SSE text rather than "provider response has no text".
+  assert.equal(result.kind, "incomplete");
+  if (result.kind === "incomplete") assert.notEqual(result.message, "provider response has no text");
+});
+
+test("streaming HTTP 400 context errors are classified without a second non-streaming POST", async () => {
+  let calls = 0;
+  const fetchImpl: FetchLike = async (_url, init) => {
+    calls += 1;
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    assert.equal(body.stream, true);
+    return jsonResponse({ error: { message: "maximum context length exceeded" } }, 400);
+  };
+  const provider = new OpenAIResponsesProvider(
+    { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+    fetchImpl,
+  );
+  const result = await provider.complete(
+    {
+      profile: { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+      system: "system",
+      messages: [{ role: "user", content: "hi" }],
+      jsonSchema: { type: "object" },
+    },
+    "sk-test",
+    "session-400",
+    { onDelta: () => {} },
+  );
+  assert.equal(calls, 1);
+  assert.equal(result.kind, "capacity_rejected");
+});
+
+test("non-SSE streaming response is reused without a second request", async () => {
+  let calls = 0;
+  const fetchImpl: FetchLike = async (_url, init) => {
+    calls += 1;
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    assert.equal(body.stream, true);
+    return jsonResponse({
+      id: "resp-fallback",
+      status: "completed",
+      output: [
+        { type: "message", content: [{ type: "output_text", text: "{\"ok\":true}" }] },
+      ],
+      usage: { input_tokens: 2, output_tokens: 1, total_tokens: 3 },
+    });
+  };
+  const provider = new OpenAIResponsesProvider(
+    { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+    fetchImpl,
+  );
+  const result = await provider.complete(
+    {
+      profile: { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+      system: "system",
+      messages: [{ role: "user", content: "hi" }],
+      jsonSchema: { type: "object", properties: { ok: { type: "boolean" } } },
+    },
+    "sk-test",
+    "session-fallback",
+    { onDelta: () => {} },
+  );
+  assert.equal(calls, 1);
+  assert.equal(result.kind, "final");
+});
+
+
+test("non-streaming HTTP 400 nested error context failures classify as capacity_rejected", async () => {
+  const fetchImpl: FetchLike = async () =>
+    jsonResponse({ error: { message: "maximum context length exceeded" } }, 400);
+  const provider = new OpenCodeGoProvider(
+    { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+    fetchImpl,
+  );
+  const result = await provider.complete(
+    {
+      profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      system: "system",
+      messages: [{ role: "user", content: "hi" }],
+      jsonSchema: { type: "object" },
+    },
+    "oc-test",
+    "session-400-nonstream",
+  );
+  assert.equal(result.kind, "capacity_rejected");
+});
+
+
+test("streaming without a terminal event is rejected instead of finalized", async () => {
+  const sseOpenAi = `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "{\"ok\":true}" })}\n\n`;
+  const openAi = new OpenAIResponsesProvider(
+    { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+    async () =>
+      new Response(sseOpenAi, { status: 200, headers: { "content-type": "text/event-stream" } }),
+  );
+  const openAiResult = await openAi.complete(
+    {
+      profile: { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+      system: "system",
+      messages: [{ role: "user", content: "hi" }],
+      jsonSchema: { type: "object" },
+    },
+    "sk-test",
+    "session-no-terminal",
+    { onDelta: () => {} },
+  );
+  assert.equal(openAiResult.kind, "transport_error");
+  if (openAiResult.kind === "transport_error") assert.equal(openAiResult.retryable, true);
+
+  const sseOpenCode = `data: ${JSON.stringify({ choices: [{ delta: { content: "{\"ok\":true}" } }] })}\n\n`;
+  const openCode = new OpenCodeGoProvider(
+    { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+    async () =>
+      new Response(sseOpenCode, { status: 200, headers: { "content-type": "text/event-stream" } }),
+  );
+  const openCodeResult = await openCode.complete(
+    {
+      profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      system: "system",
+      messages: [{ role: "user", content: "hi" }],
+      jsonSchema: { type: "object" },
+    },
+    "key",
+    "session-no-terminal",
+    { onDelta: () => {} },
+  );
+  assert.equal(openCodeResult.kind, "transport_error");
+  if (openCodeResult.kind === "transport_error") assert.equal(openCodeResult.retryable, true);
+});
+
+
+test("OpenAI streaming requires response.completed even when [DONE] is present", async () => {
+  const sse = [
+    `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "{\"ok\":true}" })}`,
+    "",
+    "data: [DONE]",
+    "",
+  ].join("\n");
+  const provider = new OpenAIResponsesProvider(
+    { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+    async () =>
+      new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
+  );
+  const result = await provider.complete(
+    {
+      profile: { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+      system: "system",
+      messages: [{ role: "user", content: "hi" }],
+      jsonSchema: { type: "object" },
+    },
+    "sk-test",
+    "session-done-only",
+    { onDelta: () => {} },
+  );
+  assert.equal(result.kind, "transport_error");
+  if (result.kind === "transport_error") assert.equal(result.retryable, true);
+});
+
+
+test("OpenAI streaming honors incomplete/failed final response status", async () => {
+  const sse = [
+    `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "{\"ok\":true}" })}`,
+    "",
+    `data: ${JSON.stringify({ type: "response.completed", response: { id: "r1", status: "incomplete", usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } })}`,
+    "",
+    "data: [DONE]",
+    "",
+  ].join("\n");
+  const provider = new OpenAIResponsesProvider(
+    { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+    async () =>
+      new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
+  );
+  const result = await provider.complete(
+    {
+      profile: { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+      system: "system",
+      messages: [{ role: "user", content: "hi" }],
+      jsonSchema: { type: "object" },
+    },
+    "sk-test",
+    "session-incomplete-status",
+    { onDelta: () => {} },
+  );
+  assert.equal(result.kind, "incomplete");
+});
+
+
+test("stopping an SSE stream early cancels the underlying reader", async () => {
+  let cancelled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const encoder = new TextEncoder();
+      controller.enqueue(
+        encoder.encode(
+          `data: ${JSON.stringify({ type: "response.completed", response: { id: "r", status: "completed", usage: {}, output: [] } })}\n\n`,
+        ),
+      );
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const provider = new OpenAIResponsesProvider(
+    { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+    async () => new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } }),
+  );
+  const result = await provider.complete(
+    {
+      profile: { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+      system: "system",
+      messages: [{ role: "user", content: "hi" }],
+      jsonSchema: { type: "object" },
+    },
+    "sk-test",
+    "session-cancel",
+    { onDelta: () => {} },
+  );
+  assert.equal(result.kind, "incomplete");
+  assert.equal(cancelled, true);
 });

@@ -145,3 +145,23 @@ test("diffConfig reports nested fields and generation does not affect diff", () 
   const second: Config = validateConfig(baseRaw(), "a", 2);
   assert.deepEqual(diffConfig(first, second), []);
 });
+
+
+test("config rejects reviewer_count above the supported maximum", () => {
+  assert.throws(
+    () => validateConfig({ ...baseRaw(), reviewer_count: 17 }, "/tmp/config.json", 1),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.diagnostics.some((entry) => entry.code === "config_invalid" && entry.fieldPath === "reviewer_count"),
+  );
+});
+
+
+test("config rejects explicit null reviewer_count instead of defaulting", () => {
+  assert.throws(
+    () => validateConfig({ ...baseRaw(), reviewer_count: null }),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.diagnostics.some((entry) => entry.code === "config_invalid" && entry.fieldPath === "reviewer_count"),
+  );
+});

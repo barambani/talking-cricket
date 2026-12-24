@@ -1,3 +1,4 @@
+import { isRecord } from "./json.ts";
 import type { ModelProfile, ProviderId } from "./config.ts";
 import {
   CapacityError,
@@ -62,9 +63,86 @@ export type ProviderResult =
       readonly retryable?: boolean;
     };
 
+export interface ModelDelta {
+  readonly kind: "text" | "reasoning";
+  readonly text: string;
+}
+
+export interface CompletionOptions {
+  readonly onDelta?: (delta: ModelDelta) => void;
+}
+
 export interface Provider {
   readonly capabilities: ProfileCapabilities;
-  complete(request: ModelRequest, apiKey: string, sessionId: string): Promise<ProviderResult>;
+  complete(
+    request: ModelRequest,
+    apiKey: string,
+    sessionId: string,
+    options?: CompletionOptions,
+  ): Promise<ProviderResult>;
+}
+
+async function* readSseData(response: Response): AsyncGenerator<string> {
+  const reader = response.body?.getReader();
+  if (reader === undefined) return;
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let completed = false;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      buffer = buffer.replace(/\r\n/g, "\n");
+      let separator = buffer.indexOf("\n\n");
+      while (separator !== -1) {
+        const rawEvent = buffer.slice(0, separator);
+        buffer = buffer.slice(separator + 2);
+        const dataLines = rawEvent
+          .split("\n")
+          .filter((line) => line.startsWith("data:"))
+          .map((line) => line.slice(5).trimStart());
+        if (dataLines.length > 0) yield dataLines.join("\n");
+        separator = buffer.indexOf("\n\n");
+      }
+    }
+    buffer += decoder.decode();
+    const trailing = buffer
+      .split("\n")
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart());
+    if (trailing.length > 0) yield trailing.join("\n");
+    completed = true;
+  } finally {
+    if (!completed) await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+function resultFromText(
+  text: string,
+  usage: TokenUsage,
+  request: ModelRequest,
+  responseId?: string,
+): ProviderResult {
+  if (text.trim().length === 0) {
+    return { kind: "incomplete", message: "provider response has no text", usage };
+  }
+  try {
+    return {
+      kind: "final",
+      text,
+      parsed: parseProviderJsonConstraints(text, request.jsonSchema),
+      usage,
+      ...(responseId === undefined ? {} : { responseId }),
+    };
+  } catch (error) {
+    return {
+      kind: "incomplete",
+      message: error instanceof Error ? error.message : "invalid JSON output",
+      usage,
+    };
+  }
 }
 
 export class ProviderError extends Error {
@@ -185,6 +263,140 @@ function responseTextFromOpenAI(data: Record<string, unknown>): string | undefin
   return undefined;
 }
 
+function providerErrorText(data: unknown): string {
+  if (!isRecord(data)) return "";
+  const error = data.error;
+  if (typeof error === "string") return error;
+  if (isRecord(error) && typeof error.message === "string") return error.message;
+  return typeof data.message === "string" ? data.message : "";
+}
+
+async function streamingHttpError(response: Response): Promise<ProviderResult> {
+  let errorText = "";
+  try {
+    const data = (await response.json()) as Record<string, unknown>;
+    errorText = providerErrorText(data);
+  } catch {
+    // Ignore unreadable error body.
+  }
+  const kind =
+    response.status === 400 && errorText.toLowerCase().includes("context")
+      ? "capacity_rejected"
+      : "transport_error";
+  return {
+    kind,
+    message: `provider HTTP ${response.status}`,
+    usage: emptyUsage(),
+    status: response.status,
+    retryable: response.status === 429 || response.status >= 500,
+  };
+}
+
+type PostedProviderRequest =
+  | { readonly response: Response; readonly error?: never }
+  | { readonly error: ProviderResult; readonly response?: never };
+
+async function postProviderJson(
+  fetchImpl: FetchLike,
+  url: string,
+  apiKey: string,
+  body: Record<string, unknown>,
+  extraHeaders: Readonly<Record<string, string>> = {},
+): Promise<PostedProviderRequest> {
+  try {
+    const response = await fetchImpl(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+        ...extraHeaders,
+      },
+      body: JSON.stringify(body),
+    });
+    return { response };
+  } catch {
+    return {
+      error: {
+        kind: "transport_error",
+        message: "provider network request failed",
+        usage: emptyUsage(),
+        retryable: true,
+      },
+    };
+  }
+}
+
+function providerMessages(request: ModelRequest): Record<string, unknown>[] {
+  return [
+    { role: "system", content: request.system },
+    ...request.messages.map((message) => ({
+      role: message.role,
+      content: message.content,
+      ...(message.role === "assistant" && message.reasoningContent !== undefined
+        ? { reasoning_content: message.reasoningContent }
+        : {}),
+    })),
+  ];
+}
+
+function openAiUsage(usageRaw: Record<string, unknown>): TokenUsage {
+  const details = isRecord(usageRaw.output_tokens_details)
+    ? usageRaw.output_tokens_details
+    : {};
+  return reportedUsage(
+    typeof usageRaw.input_tokens === "number" ? usageRaw.input_tokens : null,
+    typeof usageRaw.output_tokens === "number" ? usageRaw.output_tokens : null,
+    typeof details.reasoning_tokens === "number"
+      ? details.reasoning_tokens
+      : typeof usageRaw.reasoning_tokens === "number"
+        ? usageRaw.reasoning_tokens
+        : null,
+    typeof usageRaw.total_tokens === "number" ? usageRaw.total_tokens : null,
+  );
+}
+
+async function openSseStream(
+  fetchImpl: FetchLike,
+  endpoint: string,
+  apiKey: string,
+  body: Record<string, unknown>,
+  headers: Readonly<Record<string, string>> = {},
+): Promise<{ readonly kind: "response"; readonly response: Response } | { readonly kind: "error"; readonly result: ProviderResult }> {
+  const posted = await postProviderJson(fetchImpl, endpoint, apiKey, body, headers);
+  if (posted.error !== undefined) return { kind: "error", result: posted.error };
+  const response = posted.response;
+  if (!response.ok) return { kind: "error", result: await streamingHttpError(response) };
+  return { kind: "response", response };
+}
+
+async function consumeSseEvents(
+  response: Response,
+  onEvent: (event: Record<string, unknown>) => ProviderResult | undefined,
+  onInterrupted: () => ProviderResult,
+  onDone?: () => void,
+): Promise<ProviderResult | undefined> {
+  try {
+    for await (const raw of readSseData(response)) {
+      if (raw === "[DONE]") {
+        onDone?.();
+        break;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+      if (!isRecord(parsed)) continue;
+      const early = onEvent(parsed);
+      if (early !== undefined) return early;
+    }
+  } catch {
+    return onInterrupted();
+  }
+  return undefined;
+}
+
 export class OpenAIResponsesProvider implements Provider {
   readonly capabilities: ProfileCapabilities;
   private readonly fetchImpl: FetchLike;
@@ -198,53 +410,22 @@ export class OpenAIResponsesProvider implements Provider {
     request: ModelRequest,
     apiKey: string,
     _sessionId: string,
+    options?: CompletionOptions,
   ): Promise<ProviderResult> {
-    const body: Record<string, unknown> = {
-      model: this.capabilities.model,
-      store: false,
-      input: [
-        { role: "system", content: request.system },
-        ...request.messages.map((message) => ({
-          role: message.role,
-          content: message.content,
-          ...(message.role === "assistant" && message.reasoningContent !== undefined
-            ? { reasoning_content: message.reasoningContent }
-            : {}),
-        })),
-      ],
-      max_output_tokens: request.maxOutputTokens ?? this.capabilities.maxOutputTokens,
-    };
-    if (this.capabilities.effort.length > 0) {
-      body.reasoning = { effort: this.capabilities.effort };
+    if (options?.onDelta !== undefined) {
+      return await this.completeStreaming(request, apiKey, options);
     }
-    if (request.jsonSchema !== undefined) {
-      body.text = {
-        format: {
-          type: "json_schema",
-          name: "response",
-          schema: request.jsonSchema,
-          strict: true,
-        },
-      };
-    }
-    let response: Response;
-    try {
-      response = await this.fetchImpl(this.capabilities.endpoint, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(body),
-      });
-    } catch {
-      return {
-        kind: "transport_error",
-        message: "provider network request failed",
-        usage: emptyUsage(),
-        retryable: true,
-      };
-    }
+    const body = this.openAiRequestBody(request, false);
+    const posted = await postProviderJson(this.fetchImpl, this.capabilities.endpoint, apiKey, body);
+    if (posted.error !== undefined) return posted.error;
+    const response = posted.response;
+    return await this.parseOpenAiResponse(response, request);
+  }
+
+  private async parseOpenAiResponse(
+    response: Response,
+    request: ModelRequest,
+  ): Promise<ProviderResult> {
     let data: Record<string, unknown>;
     try {
       const parsed = (await response.json()) as unknown;
@@ -256,17 +437,12 @@ export class OpenAIResponsesProvider implements Provider {
     } catch {
       data = {};
     }
-    const usageRaw = (data.usage ?? {}) as Record<string, unknown>;
-    const usage = reportedUsage(
-      typeof usageRaw.input_tokens === "number" ? usageRaw.input_tokens : null,
-      typeof usageRaw.output_tokens === "number" ? usageRaw.output_tokens : null,
-      typeof usageRaw.reasoning_tokens === "number" ? usageRaw.reasoning_tokens : null,
-      typeof usageRaw.total_tokens === "number" ? usageRaw.total_tokens : null,
-    );
+    const usageRaw = isRecord(data.usage) ? data.usage : {};
+    const usage = openAiUsage(usageRaw);
     if (!response.ok) {
       const status = response.status;
       const kind =
-        status === 400 && String(data.error ?? data.message ?? "").toLowerCase().includes("context")
+        status === 400 && providerErrorText(data).toLowerCase().includes("context")
           ? "capacity_rejected"
           : "transport_error";
       return {
@@ -305,6 +481,132 @@ export class OpenAIResponsesProvider implements Provider {
       };
     }
   }
+
+  private openAiRequestBody(request: ModelRequest, stream: boolean): Record<string, unknown> {
+    const body: Record<string, unknown> = {
+      model: this.capabilities.model,
+      store: false,
+      ...(stream ? { stream: true } : {}),
+      input: providerMessages(request),
+      max_output_tokens: request.maxOutputTokens ?? this.capabilities.maxOutputTokens,
+    };
+    if (this.capabilities.effort.length > 0) {
+      body.reasoning = { effort: this.capabilities.effort };
+    }
+    if (request.jsonSchema !== undefined) {
+      body.text = {
+        format: {
+          type: "json_schema",
+          name: "response",
+          schema: request.jsonSchema,
+          strict: true,
+        },
+      };
+    }
+    return body;
+  }
+
+  private async completeStreaming(
+    request: ModelRequest,
+    apiKey: string,
+    options: CompletionOptions,
+  ): Promise<ProviderResult> {
+    const opened = await openSseStream(
+      this.fetchImpl,
+      this.capabilities.endpoint,
+      apiKey,
+      this.openAiRequestBody(request, true),
+    );
+    if (opened.kind === "error") return opened.result;
+    const response = opened.response;
+    if (!(response.headers.get("content-type") ?? "").includes("text/event-stream")) {
+      return await this.parseOpenAiResponse(response, request);
+    }
+    let text = "";
+    let responseId: string | undefined;
+    let usage = emptyUsage();
+    let finalResponse: Record<string, unknown> | undefined;
+    let incomplete = false;
+    let failed = false;
+    let refusal = false;
+    let sawTerminal = false;
+    const early = await consumeSseEvents(
+      response,
+      (event) => {
+        const type = typeof event.type === "string" ? event.type : "";
+        if (typeof event.response_id === "string" && responseId === undefined) {
+          responseId = event.response_id;
+        }
+        if (
+          (type === "response.output_text.delta" || type === "response.text.delta") &&
+          typeof event.delta === "string"
+        ) {
+          text += event.delta;
+          options.onDelta?.({ kind: "text", text: event.delta });
+          return undefined;
+        }
+        if (type.includes("reasoning") && type.endsWith(".delta") && typeof event.delta === "string") {
+          options.onDelta?.({ kind: "reasoning", text: event.delta });
+          return undefined;
+        }
+        if (type === "response.refusal.delta") {
+          refusal = true;
+          if (typeof event.delta === "string") {
+            text += event.delta;
+            options.onDelta?.({ kind: "text", text: event.delta });
+          }
+          return undefined;
+        }
+        if (type === "response.completed" || type === "response.incomplete" || type === "response.failed") {
+          sawTerminal = true;
+          if (isRecord(event.response)) {
+            finalResponse = event.response;
+            if (event.response.status === "incomplete") incomplete = true;
+            if (event.response.status === "failed") failed = true;
+          }
+          if (type === "response.incomplete") incomplete = true;
+          if (type === "response.failed") failed = true;
+          return undefined;
+        }
+        if (type === "error" || (event.error !== undefined && event.error !== null)) {
+          return {
+            kind: "transport_error",
+            message: "provider streaming error",
+            usage: emptyUsage(),
+            retryable: false,
+          };
+        }
+        return undefined;
+      },
+      () => ({
+        kind: "transport_error",
+        message: "provider stream interrupted",
+        usage: emptyUsage(),
+        retryable: true,
+      }),
+    );
+    if (early !== undefined) return early;
+    if (!sawTerminal) {
+      return {
+        kind: "transport_error",
+        message: "provider stream ended without terminal event",
+        usage,
+        retryable: true,
+      };
+    }
+    if (finalResponse !== undefined) {
+      if (typeof finalResponse.id === "string") responseId = finalResponse.id;
+      const usageRaw = isRecord(finalResponse.usage) ? finalResponse.usage : {};
+      usage = openAiUsage(usageRaw);
+      if (text.length === 0) {
+        text = responseTextFromOpenAI(finalResponse) ?? "";
+      }
+    }
+    if (failed) return { kind: "transport_error", message: "provider response failed", usage };
+    if (incomplete) return { kind: "incomplete", message: "provider response incomplete", usage };
+    if (refusal) return { kind: "refusal", message: "provider refused request", usage };
+    return resultFromText(text, usage, request, responseId);
+  }
 }
 
 export class OpenCodeGoProvider implements Provider {
@@ -320,51 +622,24 @@ export class OpenCodeGoProvider implements Provider {
     request: ModelRequest,
     apiKey: string,
     sessionId: string,
+    options?: CompletionOptions,
   ): Promise<ProviderResult> {
-    const body: Record<string, unknown> = {
-      model: this.capabilities.model,
-      messages: [
-        { role: "system", content: request.system },
-        ...request.messages.map((message) => ({
-          role: message.role,
-          content: message.content,
-          ...(message.role === "assistant" && message.reasoningContent !== undefined
-            ? { reasoning_content: message.reasoningContent }
-            : {}),
-        })),
-      ],
-      max_tokens: request.maxOutputTokens ?? this.capabilities.maxOutputTokens,
-      stream: false,
-    };
-    if (request.jsonSchema !== undefined) {
-      body.response_format = {
-        type: "json_schema",
-        json_schema: {
-          name: "response",
-          schema: request.jsonSchema,
-          strict: true,
-        },
-      };
+    if (options?.onDelta !== undefined) {
+      return await this.completeStreaming(request, apiKey, sessionId, options);
     }
-    let response: Response;
-    try {
-      response = await this.fetchImpl(this.capabilities.endpoint, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-          "x-opencode-session": sessionId,
-        },
-        body: JSON.stringify(body),
-      });
-    } catch {
-      return {
-        kind: "transport_error",
-        message: "provider network request failed",
-        usage: emptyUsage(),
-        retryable: true,
-      };
-    }
+    const body = this.openCodeRequestBody(request, false);
+    const posted = await postProviderJson(this.fetchImpl, this.capabilities.endpoint, apiKey, body, {
+      "x-opencode-session": sessionId,
+    });
+    if (posted.error !== undefined) return posted.error;
+    const response = posted.response;
+    return await this.parseOpenCodeResponse(response, request);
+  }
+
+  private async parseOpenCodeResponse(
+    response: Response,
+    request: ModelRequest,
+  ): Promise<ProviderResult> {
     let data: Record<string, unknown>;
     try {
       const parsed = (await response.json()) as unknown;
@@ -387,7 +662,7 @@ export class OpenCodeGoProvider implements Provider {
     if (!response.ok) {
       const status = response.status;
       const kind =
-        status === 400 && String(data.error ?? data.message ?? "").toLowerCase().includes("context")
+        status === 400 && providerErrorText(data).toLowerCase().includes("context")
           ? "capacity_rejected"
           : "transport_error";
       return {
@@ -438,6 +713,113 @@ export class OpenCodeGoProvider implements Provider {
       };
     }
   }
+
+  private openCodeRequestBody(request: ModelRequest, stream: boolean): Record<string, unknown> {
+    const body: Record<string, unknown> = {
+      model: this.capabilities.model,
+      messages: providerMessages(request),
+      max_tokens: request.maxOutputTokens ?? this.capabilities.maxOutputTokens,
+      stream,
+    };
+    if (stream) body.stream_options = { include_usage: true };
+    if (request.jsonSchema !== undefined) {
+      body.response_format = {
+        type: "json_schema",
+        json_schema: {
+          name: "response",
+          schema: request.jsonSchema,
+          strict: true,
+        },
+      };
+    }
+    return body;
+  }
+
+  private async completeStreaming(
+    request: ModelRequest,
+    apiKey: string,
+    sessionId: string,
+    options: CompletionOptions,
+  ): Promise<ProviderResult> {
+    const opened = await openSseStream(
+      this.fetchImpl,
+      this.capabilities.endpoint,
+      apiKey,
+      this.openCodeRequestBody(request, true),
+      { "x-opencode-session": sessionId },
+    );
+    if (opened.kind === "error") return opened.result;
+    const response = opened.response;
+    if (!(response.headers.get("content-type") ?? "").includes("text/event-stream")) {
+      return await this.parseOpenCodeResponse(response, request);
+    }
+    let text = "";
+    let responseId: string | undefined;
+    let finishReason: string | null = null;
+    let sawTerminal = false;
+    let usage = emptyUsage();
+    const early = await consumeSseEvents(
+      response,
+      (event) => {
+        if (typeof event.id === "string" && responseId === undefined) responseId = event.id;
+        if (isRecord(event.usage)) {
+          const usageRaw = event.usage;
+          const details = isRecord(usageRaw.completion_tokens_details)
+            ? usageRaw.completion_tokens_details
+            : {};
+          usage = reportedUsage(
+            typeof usageRaw.prompt_tokens === "number" ? usageRaw.prompt_tokens : null,
+            typeof usageRaw.completion_tokens === "number" ? usageRaw.completion_tokens : null,
+            typeof details.reasoning_tokens === "number" ? details.reasoning_tokens : null,
+            typeof usageRaw.total_tokens === "number" ? usageRaw.total_tokens : null,
+          );
+        }
+        if (event.error !== undefined && event.error !== null) {
+          return { kind: "transport_error", message: "provider streaming error", usage, retryable: false };
+        }
+        const choices = Array.isArray(event.choices) ? event.choices : [];
+        const choice = choices[0];
+        if (!isRecord(choice)) return undefined;
+        if (typeof choice.finish_reason === "string") {
+          finishReason = choice.finish_reason;
+          sawTerminal = true;
+        }
+        if (!isRecord(choice.delta)) return undefined;
+        const delta = choice.delta;
+        if (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) {
+          options.onDelta?.({ kind: "reasoning", text: delta.reasoning_content });
+        }
+        if (typeof delta.content === "string" && delta.content.length > 0) {
+          text += delta.content;
+          options.onDelta?.({ kind: "text", text: delta.content });
+        }
+        return undefined;
+      },
+      () => ({
+        kind: "transport_error",
+        message: "provider stream interrupted",
+        usage,
+        retryable: true,
+      }),
+      () => {
+        sawTerminal = true;
+      },
+    );
+    if (early !== undefined) return early;
+    if (!sawTerminal) {
+      return {
+        kind: "transport_error",
+        message: "provider stream ended without terminal event",
+        usage,
+        retryable: true,
+      };
+    }
+    if (finishReason === "length") return { kind: "incomplete", message: "provider output truncated", usage };
+    if (finishReason === "content_filter") {
+      return { kind: "refusal", message: "provider refused or filtered content", usage };
+    }
+    return resultFromText(text, usage, request, responseId);
+  }
 }
 
 export function createProvider(profile: ModelProfile, fetchImpl?: FetchLike): Provider {
@@ -482,24 +864,37 @@ export class FakeProvider implements Provider {
     request: ModelRequest,
     apiKey: string,
     sessionId: string,
+    _options?: CompletionOptions,
   ): Promise<ProviderResult> {
     this.calls.push({ request, apiKey, sessionId });
     return await this.responder(request, apiKey, sessionId);
   }
 }
 
+export type GuardedActivityPhase = "checking_capacity" | "compacting" | "calling_model";
+
 export async function completeGuarded(
   provider: Provider,
   request: ModelRequest,
   apiKey: string,
   sessionId: string,
+  onActivity?: (phase: GuardedActivityPhase) => void,
+  options?: CompletionOptions,
 ): Promise<ProviderResult> {
+  const notify = (phase: GuardedActivityPhase): void => {
+    try {
+      onActivity?.(phase);
+    } catch {
+      // Progress callbacks must never break model calls.
+    }
+  };
   const caps = provider.capabilities;
   const capacityProfile = {
     contextWindow: caps.contextWindow,
     maxOutputTokens: caps.maxOutputTokens,
   };
   const outputReserve = request.maxOutputTokens ?? caps.maxOutputTokens;
+  notify("checking_capacity");
   let system = request.system;
   let messages = [...request.messages];
   const evaluate = () =>
@@ -525,6 +920,7 @@ export async function completeGuarded(
       })),
     ];
     try {
+      notify("compacting");
       const compacted = await compactMessages(
         contextMessages,
         async (older) => {
@@ -569,7 +965,8 @@ export async function completeGuarded(
   if (!check.admissible) {
     return { kind: "capacity_rejected", message: "capacity_exhausted", usage: emptyUsage() };
   }
-  return await provider.complete({ ...request, system, messages }, apiKey, sessionId);
+  notify("calling_model");
+  return await provider.complete({ ...request, system, messages }, apiKey, sessionId, options);
 }
 
 export async function probeProvider(

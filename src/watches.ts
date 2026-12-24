@@ -1,13 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isRecord } from "./json.ts";
 import type { PollingConfig } from "./config.ts";
 import {
   externalActivityDigest,
+  isValidRepoSegment,
   matchRequestedReviewer,
+  type DiscussionItem,
   type EvidencePrior,
   type GitHubUser,
   type OpenPullsResult,
   type PostedIds,
   type PullEvidence,
+  type PullFile,
   type PullSummary,
   type ReviewerMatch,
   type StreamPrior,
@@ -67,13 +71,63 @@ export class WatchError extends Error {
   }
 }
 
-const allowedActions = new Set<WatchPermittedAction>([
+const allowedActions: ReadonlySet<string> = new Set([
   "comment",
   "approve",
   "reply",
   "resolve_thread",
 ]);
-const repoPattern = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+function isValidWatchRepo(value: string): boolean {
+  const parts = value.split("/");
+  return parts.length === 2 && parts.every((part) => isValidRepoSegment(part));
+}
+
+export function isWatchPermittedAction(value: unknown): value is WatchPermittedAction {
+  return typeof value === "string" && allowedActions.has(value);
+}
+
+function parseWatchJson(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new WatchError("watch_invalid", "stored watch JSON is invalid");
+  }
+}
+
+function parseWatchRepos(raw: string): readonly string[] {
+  const parsed: unknown = parseWatchJson(raw);
+  if (!Array.isArray(parsed) || !parsed.every((item): item is string => typeof item === "string" && isValidWatchRepo(item))) {
+    throw new WatchError("watch_invalid", "stored watch repos are invalid");
+  }
+  return parsed;
+}
+
+function parseWatchActions(raw: string): readonly WatchPermittedAction[] {
+  const parsed: unknown = parseWatchJson(raw);
+  if (!Array.isArray(parsed)) throw new WatchError("watch_invalid", "stored permitted actions are invalid");
+  if (!parsed.every(isWatchPermittedAction)) {
+    throw new WatchError("watch_invalid", "stored permitted actions are invalid");
+  }
+  return parsed as WatchPermittedAction[];
+}
+
+function parseWatchPredicate(raw: string): WatchPredicate {
+  const parsed: unknown = parseWatchJson(raw);
+  if (!isRecord(parsed) || parsed.kind !== "requested_reviewer") {
+    throw new WatchError("watch_invalid", "stored watch predicate is invalid");
+  }
+  if (parsed.teams === undefined) return { kind: "requested_reviewer" };
+  if (!Array.isArray(parsed.teams) || !parsed.teams.every((team): team is string => typeof team === "string")) {
+    throw new WatchError("watch_invalid", "stored watch teams are invalid");
+  }
+  return { kind: "requested_reviewer", teams: parsed.teams };
+}
+
+function parseWatchProvenance(raw: string): string {
+  const parsed: unknown = parseWatchJson(raw);
+  if (!isRecord(parsed)) throw new WatchError("watch_invalid", "stored watch provenance is invalid");
+  return typeof parsed.text === "string" ? parsed.text : "";
+}
 
 function validateProposal(input: {
   readonly repos: readonly string[];
@@ -86,7 +140,7 @@ function validateProposal(input: {
   readonly permittedActions: readonly WatchPermittedAction[];
   readonly provenanceText: string;
 } {
-  if (input.repos.length === 0 || input.repos.some((repo) => !repoPattern.test(repo))) {
+  if (input.repos.length === 0 || input.repos.some((repo) => !isValidWatchRepo(repo))) {
     throw new WatchError("watch_invalid", "repos must be non-empty owner/repo strings");
   }
   if (input.predicate.kind !== "requested_reviewer") {
@@ -100,7 +154,7 @@ function validateProposal(input: {
   }
   if (
     input.permittedActions.length === 0 ||
-    input.permittedActions.some((action) => !allowedActions.has(action as WatchPermittedAction))
+    input.permittedActions.some((action) => !isWatchPermittedAction(action))
   ) {
     throw new WatchError("watch_invalid", "permitted actions are invalid");
   }
@@ -108,7 +162,7 @@ function validateProposal(input: {
     throw new WatchError("watch_invalid", "provenance text is required");
   }
   const uniqueRepos = [...new Set(input.repos)];
-  const uniqueActions = [...new Set(input.permittedActions)] as WatchPermittedAction[];
+  const uniqueActions = [...new Set(input.permittedActions)].filter(isWatchPermittedAction);
   return {
     repos: uniqueRepos,
     predicate: input.predicate,
@@ -248,10 +302,10 @@ export class WatchManager {
     return this.store.listWatches().map((watch) => ({
       id: watch.id,
       version: watch.version,
-      repos: JSON.parse(watch.reposJson) as string[],
-      predicate: JSON.parse(watch.predicateJson) as WatchPredicate,
-      permittedActions: JSON.parse(watch.permittedActionsJson) as WatchPermittedAction[],
-      provenanceText: (JSON.parse(watch.provenanceJson) as { text?: string }).text ?? "",
+      repos: parseWatchRepos(watch.reposJson),
+      predicate: parseWatchPredicate(watch.predicateJson),
+      permittedActions: parseWatchActions(watch.permittedActionsJson),
+      provenanceText: parseWatchProvenance(watch.provenanceJson),
       state: watch.state,
     }));
   }
@@ -374,8 +428,8 @@ export async function pollOnce(input: PollOnceInput): Promise<PollOnceResult> {
   for (const activation of activations) {
     const watch = input.store.getWatch(activation.watchId);
     if (watch === undefined || watch.state !== "active") continue;
-    const repos = JSON.parse(watch.reposJson) as string[];
-    const permittedActions = JSON.parse(watch.permittedActionsJson) as WatchPermittedAction[];
+    const repos = parseWatchRepos(watch.reposJson);
+    const permittedActions = parseWatchActions(watch.permittedActionsJson);
     for (const repoFullName of repos) {
       const [owner, repo] = repoFullName.split("/");
       if (owner === undefined || repo === undefined) continue;
@@ -498,11 +552,8 @@ export async function pollOnce(input: PollOnceInput): Promise<PollOnceResult> {
 
 function isPendingWatchIntent(intent: WriteIntentRecord, watchId: string): boolean {
   try {
-    const origin = JSON.parse(intent.authorisingOriginJson) as {
-      readonly kind?: string;
-      readonly watchId?: string;
-    };
-    return origin.kind === "watch" && origin.watchId === watchId;
+    const origin: unknown = parseWatchJson(intent.authorisingOriginJson);
+    return isRecord(origin) && origin.kind === "watch" && origin.watchId === watchId;
   } catch {
     return false;
   }
@@ -532,17 +583,15 @@ function parseStreamPrior<T>(
 ): StreamPrior<readonly T[]> | undefined {
   const validator = validators[key];
   const cached = streams[key];
-  if (typeof validator !== "object" || validator === null || !Array.isArray(cached)) {
+  if (!isRecord(validator) || typeof validator.complete !== "boolean" || !Array.isArray(cached)) {
     return undefined;
   }
-  const record = validator as Record<string, unknown>;
-  if (typeof record.complete !== "boolean") return undefined;
   return {
-    complete: record.complete,
-    ...(typeof record.etag === "string" ? { etag: record.etag } : {}),
-    ...(typeof record.lastModified === "string" ? { lastModified: record.lastModified } : {}),
-    ...(typeof record.coverageBoundary === "string"
-      ? { coverageBoundary: record.coverageBoundary }
+    complete: validator.complete,
+    ...(typeof validator.etag === "string" ? { etag: validator.etag } : {}),
+    ...(typeof validator.lastModified === "string" ? { lastModified: validator.lastModified } : {}),
+    ...(typeof validator.coverageBoundary === "string"
+      ? { coverageBoundary: validator.coverageBoundary }
       : {}),
     cached: cached as readonly T[],
   };
@@ -553,39 +602,22 @@ function parseEvidencePrior(
 ): EvidencePrior | undefined {
   if (row === undefined) return undefined;
   try {
-    const value = JSON.parse(String(row.value_json ?? "null")) as Record<string, unknown> | null;
-    const validator = JSON.parse(String(row.validator_json ?? "null")) as Record<string, unknown> | null;
-    if (value === null || validator === null) return undefined;
+    const value: unknown = parseWatchJson(String(row.value_json ?? "null"));
+    const validator: unknown = parseWatchJson(String(row.validator_json ?? "null"));
+    if (!isRecord(value) || !isRecord(validator)) return undefined;
     const streams = value.streams;
     const prStreams = validator.prStreams;
-    if (
-      typeof streams !== "object" ||
-      streams === null ||
-      typeof prStreams !== "object" ||
-      prStreams === null
-    ) {
-      return undefined;
-    }
-    const streamRecord = streams as Record<string, unknown>;
-    const validatorRecord = prStreams as Record<string, unknown>;
-    const issueComments = parseStreamPrior<never>(
-      validatorRecord,
-      streamRecord,
-      "issueComments",
-    );
-    const reviewComments = parseStreamPrior<never>(
-      validatorRecord,
-      streamRecord,
-      "reviewComments",
-    );
-    const reviews = parseStreamPrior<never>(validatorRecord, streamRecord, "reviews");
-    const files = parseStreamPrior<never>(validatorRecord, streamRecord, "files");
+    if (!isRecord(streams) || !isRecord(prStreams)) return undefined;
+    const issueComments = parseStreamPrior<DiscussionItem>(prStreams, streams, "issueComments");
+    const reviewComments = parseStreamPrior<DiscussionItem>(prStreams, streams, "reviewComments");
+    const reviews = parseStreamPrior<DiscussionItem>(prStreams, streams, "reviews");
+    const files = parseStreamPrior<PullFile>(prStreams, streams, "files");
     return {
       ...(issueComments === undefined ? {} : { issueComments }),
       ...(reviewComments === undefined ? {} : { reviewComments }),
       ...(reviews === undefined ? {} : { reviews }),
       ...(files === undefined ? {} : { files }),
-    } as EvidencePrior;
+    };
   } catch {
     return undefined;
   }
@@ -596,10 +628,10 @@ function parseOpenPullsPrior(
 ): StreamPrior<readonly PullSummary[]> | undefined {
   if (row === undefined) return undefined;
   try {
-    const cached = JSON.parse(String(row.value_json ?? "null")) as unknown;
-    const validator = JSON.parse(String(row.validator_json ?? "null")) as unknown;
-    if (!Array.isArray(cached) || typeof validator !== "object" || validator === null) return undefined;
-    const record = validator as Record<string, unknown>;
+    const cached: unknown = parseWatchJson(String(row.value_json ?? "null"));
+    const validator: unknown = parseWatchJson(String(row.validator_json ?? "null"));
+    if (!Array.isArray(cached) || !isRecord(validator)) return undefined;
+    const record = validator;
     if (typeof record.complete !== "boolean") return undefined;
     return {
       complete: record.complete,
@@ -614,9 +646,7 @@ function parseOpenPullsPrior(
 }
 
 function errorCode(error: unknown): string {
-  if (typeof error === "object" && error !== null && "code" in error) {
-    return String((error as { code: unknown }).code);
-  }
+  if (isRecord(error) && "code" in error) return String(error.code);
   return "error";
 }
 
@@ -628,8 +658,7 @@ export function overlappingWatchIds(
     .listWatches()
     .filter((watch) => {
       if (watch.state !== "active") return false;
-      const repos = JSON.parse(watch.reposJson) as string[];
-      return repos.includes(repoFullName);
+      return parseWatchRepos(watch.reposJson).includes(repoFullName);
     })
     .map((watch) => watch.id);
 }

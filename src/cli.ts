@@ -3,8 +3,11 @@ import { stdin as input, stdout as output } from "node:process";
 import { ConfigError, DEFAULT_CONFIG_PATH, loadConfig } from "./config.ts";
 import { App, AppError, type AppOptions } from "./coordinator.ts";
 import { parseLogLevel, type LogLevel } from "./log.ts";
+import { runTui } from "./tui.ts";
 
 export interface CliIO {
+  readonly input?: NodeJS.ReadStream;
+  readonly output?: NodeJS.WriteStream;
   write(text: string): void;
   writeError(text: string): void;
   question(prompt: string): Promise<string>;
@@ -12,6 +15,8 @@ export interface CliIO {
 
 function defaultIO(): CliIO {
   return {
+    input,
+    output,
     write(text: string) {
       output.write(text);
     },
@@ -209,20 +214,11 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
   try {
     switch (parsed.command) {
       case "tui": {
-        const conversation = await app.createConversation();
-        io.write("Talking Cricket ready. Type naturally; say exit or quit to stop.\n");
-        while (true) {
-          const line = await io.question("> ");
-          const trimmed = line.trim();
-          if (trimmed.length === 0) continue;
-          if (trimmed === "exit" || trimmed === "quit") break;
-          try {
-            const reply = await conversation.handleMessage(trimmed);
-            io.write(`${reply}\n`);
-          } catch (error) {
-            io.writeError(`${JSON.stringify({ error: "request_failed", message: error instanceof Error ? error.message : String(error) })}\n`);
-          }
+        if (io.input === undefined || io.output === undefined) {
+          io.writeError("tui requires input and output streams\n");
+          return 2;
         }
+        await runTui(app, { input: io.input, output: io.output });
         return 0;
       }
       case "review": {
@@ -232,22 +228,23 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
           return 2;
         }
         const result = await app.review(url);
-        if (result.status !== "frozen" || result.draft === undefined) {
-          io.write(`${JSON.stringify({ status: result.status, reason: result.reason ?? null })}\n`);
-          return result.status === "frozen" ? 0 : 4;
+        if (result.status !== "frozen") {
+          io.write(`${JSON.stringify({ status: result.status, reason: result.reason })}\n`);
+          return 4;
         }
         if (app.dryRun) {
-          const publication = await app.publishDryRunWithoutConfirmation(result.cycle, result.draft);
-          io.write(`${JSON.stringify({ status: "frozen", verdict: result.result?.verdict, publication })}\n`);
+          const publication = await app.publishDryRunWithoutConfirmation(result.cycle, result.result);
+          io.write(`${JSON.stringify({ status: "frozen", verdict: result.result.verdict, publication })}\n`);
           return 0;
         }
-        const pending = await app.prepareSupervisedPublish(result.cycle, result.draft);
+        const pending = await app.prepareSupervisedPublish(result.cycle, result.result);
         io.write(
           `${JSON.stringify(
             {
               cycleId: result.cycle.id,
               summary: pending.draft.summary,
               inlineCommentCount: pending.draft.inlineComments.length,
+              prCommentCount: pending.draft.prComments.length,
               complete: pending.draft.complete,
               blocking: pending.draft.blocking,
               payloadDigest: pending.payloadDigest,

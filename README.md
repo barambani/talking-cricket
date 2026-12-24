@@ -1,4 +1,4 @@
-# talking-cricket
+# Talking Cricket
 
 A TypeScript/Node 26 application-controlled pull request reviewer. The operator talks in natural English to a coordinator that pins GitHub PR evidence, gathers independent reviewer evaluations, prepares review outcomes and posts authorised GitHub review activity through a deterministic publisher. Reviewers are read-only; the application owns context, secrets, publication authority, monitoring watches and durable state.
 
@@ -43,4 +43,4 @@ Structured JSON-lines logs go to `talking-cricket.log` beside `workflow.sqlite` 
 
 ## Review policies
 
-The reviewer-side method lives in [skills/review/SKILL.md](skills/review/SKILL.md) and its references regardless of harness edition. Overlays and shared contracts remain part of the same bundle; the application publisher performs any authorised posting outside the reviewer skill.
+The reviewer-side method lives in [skills/review/SKILL.md](skills/review/SKILL.md), and the consolidation method lives in [skills/coordinator/SKILL.md](skills/coordinator/SKILL.md). Overlays and shared contracts remain part of the same bundle; the application publisher performs any authorised posting outside these skills.
