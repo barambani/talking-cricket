@@ -589,3 +589,637 @@ test("stopping an SSE stream early cancels the underlying reader", async () => {
   assert.equal(result.kind, "incomplete");
   assert.equal(cancelled, true);
 });
+
+
+test("OpenAI non-streaming refusal content parts are classified as refusal", async () => {
+  const provider = new OpenAIResponsesProvider(
+    { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+    async () =>
+      jsonResponse({
+        id: "resp-refusal",
+        status: "completed",
+        output: [
+          { type: "message", content: [{ type: "refusal", refusal: "I cannot help with that." }] },
+        ],
+        usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+      }),
+  );
+  const result = await provider.complete(
+    {
+      profile: { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+      system: "system",
+      messages: [{ role: "user", content: "hi" }],
+    },
+    "sk-test",
+    "session-refusal",
+  );
+  assert.equal(result.kind, "refusal");
+});
+
+test("OpenAI failed response status is an explicit non-retryable transport error", async () => {
+  const provider = new OpenAIResponsesProvider(
+    { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+    async () => jsonResponse({ id: "resp-failed", status: "failed" }),
+  );
+  const result = await provider.complete(
+    {
+      profile: { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+      system: "system",
+      messages: [{ role: "user", content: "hi" }],
+    },
+    "sk-test",
+    "session-failed",
+  );
+  assert.equal(result.kind, "transport_error");
+  if (result.kind === "transport_error") assert.equal(result.retryable, false);
+});
+
+test("provider JSON parsing leaves response shape validation to downstream consumers", async () => {
+  const provider = new OpenAIResponsesProvider(
+    { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+    async () =>
+      jsonResponse({
+        id: "resp-shape",
+        status: "completed",
+        output: [
+          { type: "message", content: [{ type: "output_text", text: "{\"ok\":\"wrong\"}" }] },
+        ],
+        usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      }),
+  );
+  const result = await provider.complete(
+    {
+      profile: { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+      system: "system",
+      messages: [{ role: "user", content: "hi" }],
+      jsonSchema: { type: "object", properties: { ok: { type: "boolean" } } },
+    },
+    "sk-test",
+    "session-shape",
+  );
+  assert.equal(result.kind, "final");
+  if (result.kind === "final") assert.deepEqual(result.parsed, { ok: "wrong" });
+});
+
+test("completeGuarded preserves reasoningContent in capacity checks and compaction", async () => {
+  const seen: Array<{ readonly system: string; readonly messages: readonly { readonly role: string; readonly content: string; readonly reasoningContent?: string }[] }> = [];
+  const provider: Provider = {
+    capabilities: {
+      provider: "opencode-go",
+      apiFamily: "openai-completions",
+      endpoint: "https://example.invalid",
+      model: "reasoning-model",
+      effort: "",
+      contextWindow: 4800,
+      maxOutputTokens: 100,
+      adapterContractVersion: "1",
+      strictSchemaRequired: true,
+      requiresReasoningReplay: true,
+    },
+    async complete(request): Promise<ProviderResult> {
+      seen.push({ system: request.system, messages: request.messages });
+      if (request.system.includes("Summarise the older conversation")) {
+        return { kind: "final", text: "short checkpoint", parsed: undefined, usage: reportedUsage(1, 1, 0, 2) };
+      }
+      return { kind: "final", text: "final", parsed: undefined, usage: reportedUsage(1, 1, 0, 2) };
+    },
+  };
+  const profile = { provider: "opencode-go" as const, model: "deepseek-v4.1-flash" };
+  const reasoning = `reasoning:${"r".repeat(4000)}`;
+  const result = await completeGuarded(
+    provider,
+    {
+      profile,
+      system: "sys",
+      messages: [
+        { role: "user", content: "a".repeat(3000) },
+        { role: "user", content: "b".repeat(3000) },
+        { role: "assistant", content: "ok", reasoningContent: reasoning },
+        { role: "user", content: "c".repeat(800) },
+      ],
+    },
+    "key",
+    "session-reasoning",
+  );
+  assert.equal(result.kind, "final");
+  assert.equal(seen.length, 2);
+  assert.ok(seen[0]?.system.includes("Summarise"));
+  assert.ok(seen[1]?.system.includes("Checkpoint (CP1-CP4)"));
+  const assistant = seen[1]?.messages.find((message) => message.role === "assistant");
+  assert.equal(assistant?.reasoningContent, reasoning);
+});
+
+test("provider adapters accept schema-less plain-text compaction responses", async () => {
+  const openAi = new OpenAIResponsesProvider(
+    { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+    async () =>
+      jsonResponse({
+        id: "compact-openai",
+        status: "completed",
+        output: [{ type: "message", content: [{ type: "output_text", text: "short checkpoint plain text" }] }],
+        usage: { input_tokens: 4, output_tokens: 2, total_tokens: 6 },
+      }),
+  );
+  const openAiResult = await openAi.complete(
+    {
+      profile: { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+      system: "summarise",
+      messages: [{ role: "user", content: "older conversation" }],
+    },
+    "sk-test",
+    "session-compact-openai",
+  );
+  assert.equal(openAiResult.kind, "final");
+  if (openAiResult.kind === "final") {
+    assert.equal(openAiResult.text, "short checkpoint plain text");
+    assert.equal(openAiResult.parsed, undefined);
+  }
+
+  const profile = { provider: "opencode-go" as const, model: "deepseek-v4.1-flash" };
+  const openCode = new OpenCodeGoProvider(profile, async () =>
+    jsonResponse({
+      id: "compact-open-code",
+      choices: [{ finish_reason: "stop", message: { role: "assistant", content: "plain summary" } }],
+      usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 },
+    }),
+  );
+  const openCodeResult = await openCode.complete(
+    {
+      profile,
+      system: "summarise",
+      messages: [{ role: "user", content: "older conversation" }],
+    },
+    "oc-test",
+    "session-compact-opencode",
+  );
+  assert.equal(openCodeResult.kind, "final");
+  if (openCodeResult.kind === "final") {
+    assert.equal(openCodeResult.text, "plain summary");
+    assert.equal(openCodeResult.parsed, undefined);
+  }
+});
+
+test("completeGuarded compacts with real adapter plain-text summary and JSON final response", async () => {
+  const profile = { provider: "openai" as const, model: "gpt-6.3-astra", effort: "low" as const };
+  const bodies: Record<string, unknown>[] = [];
+  const real = new OpenAIResponsesProvider(profile, async (_url, init) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    bodies.push(body);
+    if (body.text === undefined) {
+      return jsonResponse({
+        id: "sum-real",
+        status: "completed",
+        output: [{ type: "message", content: [{ type: "output_text", text: "short checkpoint" }] }],
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+      });
+    }
+    return jsonResponse({
+      id: "final-real",
+      status: "completed",
+      output: [{ type: "message", content: [{ type: "output_text", text: "{\"ok\":true}" }] }],
+      usage: { input_tokens: 20, output_tokens: 5, total_tokens: 25 },
+    });
+  });
+  const smallProvider: Provider = {
+    capabilities: { ...real.capabilities, contextWindow: 2700, maxOutputTokens: 100 },
+    complete: (request, apiKey, sessionId, options) =>
+      real.complete(request, apiKey, sessionId, options),
+  };
+  const result = await completeGuarded(
+    smallProvider,
+    {
+      profile,
+      system: "sys",
+      messages: [
+        { role: "user", content: "a".repeat(400) },
+        { role: "assistant", content: "b".repeat(400) },
+        { role: "user", content: "r".repeat(800) },
+        { role: "assistant", content: "s".repeat(800) },
+      ],
+      jsonSchema: { type: "object", properties: { ok: { type: "boolean" } } },
+    },
+    "key",
+    "session-real-compaction",
+  );
+  assert.equal(result.kind, "final");
+  if (result.kind === "final") assert.deepEqual(result.parsed, { ok: true });
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[0]?.text, undefined);
+  assert.ok(bodies[1]?.text !== undefined);
+});
+
+test("completeGuarded surfaces compaction usage and preserves summary provider failures", async () => {
+  const profile = { provider: "opencode-go" as const, model: "deepseek-v4.1-flash" };
+  const makeProvider = (summary: ProviderResult): Provider => ({
+    capabilities: {
+      provider: "opencode-go",
+      apiFamily: "openai-completions",
+      endpoint: "https://example.invalid",
+      model: "small-model",
+      effort: "",
+      contextWindow: 2700,
+      maxOutputTokens: 100,
+      adapterContractVersion: "1",
+      strictSchemaRequired: true,
+      requiresReasoningReplay: false,
+    },
+    async complete(request): Promise<ProviderResult> {
+      if (request.system.includes("Summarise the older conversation")) return summary;
+      return { kind: "final", text: "final", parsed: undefined, usage: reportedUsage(1, 1, 0, 2) };
+    },
+  });
+  const request = {
+    profile,
+    system: "sys",
+    messages: [
+      { role: "user" as const, content: "a".repeat(400) },
+      { role: "assistant" as const, content: "b".repeat(400) },
+      { role: "user" as const, content: "r".repeat(800) },
+      { role: "assistant" as const, content: "s".repeat(800) },
+    ],
+  };
+  const summaryUsage = reportedUsage(3, 4, 0, 7);
+  const observed: Array<{ input: number | null; output: number | null; total: number | null }> = [];
+  const ok = await completeGuarded(
+    makeProvider({ kind: "final", text: "short checkpoint", parsed: undefined, usage: summaryUsage }),
+    request,
+    "key",
+    "session-usage",
+    undefined,
+    { onCompactionUsage: (usage) => observed.push(usage) },
+  );
+  assert.equal(ok.kind, "final");
+  assert.deepEqual(observed, [summaryUsage]);
+
+  const refusalUsage = reportedUsage(5, 6, 0, 11);
+  const failedObserved: Array<{ total: number | null }> = [];
+  const failedLedger: Array<{ outcome: string; total: number | null }> = [];
+  const failed = await completeGuarded(
+    makeProvider({
+      kind: "refusal",
+      message: "summary refused",
+      usage: refusalUsage,
+    }),
+    request,
+    "key",
+    "session-refusal",
+    undefined,
+    {
+      onCompactionUsage: (usage) => {
+        failedObserved.push(usage);
+        failedLedger.push({ outcome: "compacted", total: usage.total });
+      },
+    },
+  );
+  failedLedger.push({ outcome: failed.kind, total: failed.usage.total });
+  assert.equal(failed.kind, "refusal");
+  if (failed.kind === "refusal") assert.equal(failed.message, "summary refused");
+  assert.deepEqual(failed.usage, refusalUsage);
+  assert.deepEqual(failedObserved, []);
+  assert.deepEqual(failedLedger, [{ outcome: "refusal", total: 11 }]);
+
+  const emptyUsageResult = reportedUsage(7, 8, 0, 15);
+  const emptyObserved: Array<{ total: number | null }> = [];
+  const empty = await completeGuarded(
+    makeProvider({ kind: "final", text: "   ", parsed: undefined, usage: emptyUsageResult }),
+    request,
+    "key",
+    "session-empty-summary",
+    undefined,
+    { onCompactionUsage: (usage) => emptyObserved.push(usage) },
+  );
+  assert.equal(empty.kind, "incomplete");
+  assert.deepEqual(empty.usage, emptyUsageResult);
+  assert.deepEqual(emptyObserved, []);
+});
+
+test("completeGuarded preserves retained message roles after compaction", async () => {
+  const profile = { provider: "opencode-go" as const, model: "deepseek-v4.1-flash" };
+  const seen: Array<readonly { readonly role: string; readonly content: string }[]> = [];
+  const provider: Provider = {
+    capabilities: {
+      provider: "opencode-go",
+      apiFamily: "openai-completions",
+      endpoint: "https://example.invalid",
+      model: "small-model",
+      effort: "",
+      contextWindow: 2700,
+      maxOutputTokens: 100,
+      adapterContractVersion: "1",
+      strictSchemaRequired: true,
+      requiresReasoningReplay: false,
+    },
+    async complete(request): Promise<ProviderResult> {
+      seen.push(request.messages);
+      if (request.system.includes("Summarise the older conversation")) {
+        return { kind: "final", text: "short checkpoint", parsed: undefined, usage: reportedUsage(1, 1, 0, 2) };
+      }
+      return { kind: "final", text: "final", parsed: undefined, usage: reportedUsage(1, 1, 0, 2) };
+    },
+  };
+  const result = await completeGuarded(
+    provider,
+    {
+      profile,
+      system: "sys",
+      messages: [
+        { role: "user", content: "a".repeat(600) },
+        { role: "assistant", content: "b".repeat(600) },
+        { role: "assistant", content: "r".repeat(600) },
+        { role: "system", content: "s".repeat(600) },
+      ],
+    },
+    "key",
+    "session-role-preservation",
+  );
+  assert.equal(result.kind, "final");
+  assert.equal(seen.length, 2);
+  assert.deepEqual(seen[1]?.map((message) => message.role), ["assistant", "system"]);
+});
+
+test("completeGuarded propagates compaction usage callback failures", async () => {
+  const profile = { provider: "opencode-go" as const, model: "deepseek-v4.1-flash" };
+  const provider: Provider = {
+    capabilities: {
+      provider: "opencode-go",
+      apiFamily: "openai-completions",
+      endpoint: "https://example.invalid",
+      model: "small-model",
+      effort: "",
+      contextWindow: 2700,
+      maxOutputTokens: 100,
+      adapterContractVersion: "1",
+      strictSchemaRequired: true,
+      requiresReasoningReplay: false,
+    },
+    async complete(request): Promise<ProviderResult> {
+      if (request.system.includes("Summarise the older conversation")) {
+        return { kind: "final", text: "short checkpoint", parsed: undefined, usage: reportedUsage(3, 4, 0, 7) };
+      }
+      return { kind: "final", text: "final", parsed: undefined, usage: reportedUsage(1, 1, 0, 2) };
+    },
+  };
+  await assert.rejects(
+    async () =>
+      await completeGuarded(
+        provider,
+        {
+          profile,
+          system: "sys",
+          messages: [
+            { role: "user", content: "a".repeat(600) },
+            { role: "assistant", content: "b".repeat(600) },
+            { role: "user", content: "r".repeat(600) },
+            { role: "assistant", content: "s".repeat(600) },
+          ],
+        },
+        "key",
+        "session-usage-callback-throw",
+        undefined,
+        {
+          onCompactionUsage: () => {
+            throw new Error("compaction usage ledger failed");
+          },
+        },
+      ),
+    /compaction usage ledger failed/,
+  );
+});
+
+test("completeGuarded propagates exceptions thrown during compaction summarization", async () => {
+  const profile = { provider: "opencode-go" as const, model: "deepseek-v4.1-flash" };
+  const throwingProvider: Provider = {
+    capabilities: {
+      provider: "opencode-go",
+      apiFamily: "openai-completions",
+      endpoint: "https://example.invalid",
+      model: "small-model",
+      effort: "",
+      contextWindow: 2700,
+      maxOutputTokens: 100,
+      adapterContractVersion: "1",
+      strictSchemaRequired: true,
+      requiresReasoningReplay: false,
+    },
+    async complete(request): Promise<ProviderResult> {
+      if (request.system.includes("Summarise the older conversation")) {
+        throw new Error("summary transport exploded");
+      }
+      return { kind: "final", text: "final", parsed: undefined, usage: reportedUsage(1, 1, 0, 2) };
+    },
+  };
+  await assert.rejects(
+    async () =>
+      await completeGuarded(
+        throwingProvider,
+        {
+          profile,
+          system: "sys",
+          messages: [
+            { role: "user", content: "a".repeat(400) },
+            { role: "assistant", content: "b".repeat(400) },
+            { role: "user", content: "r".repeat(800) },
+            { role: "assistant", content: "s".repeat(800) },
+          ],
+        },
+        "key",
+        "session-throw-summary",
+      ),
+    /summary transport exploded/,
+  );
+});
+
+test("provider requests time out stalled headers and SSE streams as retryable transport errors", { timeout: 2000 }, async () => {
+  const profile = { provider: "opencode-go" as const, model: "deepseek-v4.1-flash" };
+  let headersAborted = false;
+  const stalledHeaders = new OpenCodeGoProvider(
+    profile,
+    (_url, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          headersAborted = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      }),
+    20,
+  );
+  const headerResult = await stalledHeaders.complete(
+    { profile, system: "s", messages: [{ role: "user", content: "u" }] },
+    "k",
+    "session-timeout-headers",
+  );
+  assert.equal(headerResult.kind, "transport_error");
+  if (headerResult.kind === "transport_error") {
+    assert.equal(headerResult.retryable, true);
+    assert.match(headerResult.message, /timed out/);
+  }
+  assert.equal(headersAborted, true);
+
+  let streamCancelled = false;
+  const stalledStream = new OpenCodeGoProvider(
+    profile,
+    async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('data: {"id":"partial"}\n\n'));
+          },
+          cancel() {
+            streamCancelled = true;
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      ),
+    20,
+  );
+  const streamResult = await stalledStream.complete(
+    { profile, system: "s", messages: [{ role: "user", content: "u" }] },
+    "k",
+    "session-timeout-stream",
+    { onDelta() {} },
+  );
+  assert.equal(streamResult.kind, "transport_error");
+  if (streamResult.kind === "transport_error") assert.equal(streamResult.retryable, true);
+  assert.equal(streamCancelled, true);
+});
+
+test("OpenAI provider requests time out stalled headers and SSE streams as retryable transport errors", { timeout: 2000 }, async () => {
+  const profile = { provider: "openai" as const, model: "gpt-6.3-astra", effort: "low" as const };
+  let headersAborted = false;
+  const stalledHeaders = new OpenAIResponsesProvider(
+    profile,
+    (_url, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          headersAborted = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      }),
+    20,
+  );
+  const headerResult = await stalledHeaders.complete(
+    { profile, system: "s", messages: [{ role: "user", content: "u" }] },
+    "k",
+    "session-openai-timeout-headers",
+  );
+  assert.equal(headerResult.kind, "transport_error");
+  if (headerResult.kind === "transport_error") {
+    assert.equal(headerResult.retryable, true);
+    assert.match(headerResult.message, /timed out/);
+  }
+  assert.equal(headersAborted, true);
+
+  let streamCancelled = false;
+  const stalledStream = new OpenAIResponsesProvider(
+    profile,
+    async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('data: {"type":"response.output_text.delta","delta":"x"}\n\n'));
+          },
+          cancel() {
+            streamCancelled = true;
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      ),
+    20,
+  );
+  const streamResult = await stalledStream.complete(
+    { profile, system: "s", messages: [{ role: "user", content: "u" }] },
+    "k",
+    "session-openai-timeout-stream",
+    { onDelta() {} },
+  );
+  assert.equal(streamResult.kind, "transport_error");
+  if (streamResult.kind === "transport_error") assert.equal(streamResult.retryable, true);
+  assert.equal(streamCancelled, true);
+});
+
+test("provider body read failures are transport errors distinct from JSON parse failures", async () => {
+  const openAiProfile = { provider: "openai" as const, model: "gpt-6.3-astra", effort: "low" as const };
+  const openCodeProfile = { provider: "opencode-go" as const, model: "deepseek-v4.1-flash" as const };
+  const brokenBody = (): Response =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('{"id":"x"'));
+          controller.error(new Error("socket reset"));
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  const adapters = [
+    {
+      name: "openai",
+      profile: openAiProfile,
+      make: (fetchImpl: FetchLike): Provider => new OpenAIResponsesProvider(openAiProfile, fetchImpl),
+    },
+    {
+      name: "opencode",
+      profile: openCodeProfile,
+      make: (fetchImpl: FetchLike): Provider => new OpenCodeGoProvider(openCodeProfile, fetchImpl),
+    },
+  ];
+  for (const adapter of adapters) {
+    const request = {
+      profile: adapter.profile,
+      system: "s",
+      messages: [{ role: "user" as const, content: "u" }],
+      jsonSchema: { type: "object" },
+    };
+    const broken = adapter.make(async () => brokenBody());
+    const readError = await broken.complete(request, "k", `session-read-${adapter.name}`);
+    assert.equal(readError.kind, "transport_error", adapter.name);
+    if (readError.kind === "transport_error") {
+      assert.equal(readError.retryable, true, adapter.name);
+      assert.match(readError.message, /body read failed/, adapter.name);
+    }
+    const malformed = adapter.make(
+      async () =>
+        new Response("{not json", {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    const parseError = await malformed.complete(request, "k", `session-parse-${adapter.name}`);
+    assert.equal(parseError.kind, "incomplete", adapter.name);
+  }
+});
+
+test("OpenAI streaming response.completed refusal is classified as refusal", async () => {
+  const sse = [
+    `data: ${JSON.stringify({
+      type: "response.completed",
+      response: {
+        id: "resp-refusal",
+        status: "completed",
+        output: [{ type: "message", content: [{ type: "refusal", refusal: "I cannot help with that." }] }],
+        usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+      },
+    })}`,
+    "",
+    "data: [DONE]",
+    "",
+  ].join("\n");
+  const provider = new OpenAIResponsesProvider(
+    { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+    async () =>
+      new Response(sse, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      }),
+  );
+  const result = await provider.complete(
+    {
+      profile: { provider: "openai", model: "gpt-6.3-astra", effort: "low" },
+      system: "system",
+      messages: [{ role: "user", content: "hi" }],
+    },
+    "sk-test",
+    "session-stream-refusal",
+    { onDelta() {} },
+  );
+  assert.equal(result.kind, "refusal");
+});

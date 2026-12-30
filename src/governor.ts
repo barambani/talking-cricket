@@ -102,6 +102,10 @@ export class GitHubRequestGovernor {
       state.backoffUntil = null;
       state.blockedReason = null;
     }
+    if (state.resetAt !== null && state.resetAt <= now) {
+      state.remaining = null;
+      state.resetAt = null;
+    }
     if (state.remaining !== null) {
       if (state.remaining <= 0) {
         const retryAt = state.resetAt ?? now + 60_000;
@@ -135,8 +139,18 @@ export class GitHubRequestGovernor {
     }
     const retryAfterText = get("retry-after");
     if (retryAfterText !== null && retryAfterText.trim() !== "") {
-      const seconds = Number(retryAfterText);
-      if (Number.isFinite(seconds) && seconds >= 0) {
+      const trimmed = retryAfterText.trim();
+      const numeric = Number(trimmed);
+      let seconds: number | undefined;
+      if (Number.isFinite(numeric) && numeric >= 0) {
+        seconds = Math.min(86_400, numeric);
+      } else {
+        const dateMs = Date.parse(trimmed);
+        if (Number.isFinite(dateMs)) {
+          seconds = Math.min(86_400, Math.max(0, Math.ceil((dateMs - this.now()) / 1000)));
+        }
+      }
+      if (seconds !== undefined) {
         const until = this.now() + seconds * 1000;
         state.backoffUntil = until;
         state.blockedReason = "rate_limited";

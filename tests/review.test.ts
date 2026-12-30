@@ -4,12 +4,22 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "../src/store.ts";
-import { FakeProvider, reportedUsage } from "../src/providers.ts";
+import {
+  FakeProvider,
+  ProviderError,
+  completeGuarded,
+  reportedUsage,
+  type Provider,
+  type ProviderResult,
+  type TokenUsage,
+} from "../src/providers.ts";
 import { loadSkillBundle } from "../src/skills.ts";
 import { comparisonFingerprintFrom, type PullEvidence } from "../src/github.ts";
+import { createLogger, type Logger } from "../src/log.ts";
 import {
   containsDelegatedInvestigation,
   deriveVerdict,
+  evaluateEvidenceCompleteness,
   runReviewCycle,
   buildEvidenceText,
   validateReport,
@@ -58,6 +68,36 @@ function evidence(): PullEvidence {
 }
 
 const fakeGithub = { fetchEvidence: async () => evidence() };
+
+function cleanProvider(): FakeProvider {
+  return new FakeProvider(
+    { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+    (request) => {
+      if (request.system.includes("Evaluate whether the consolidated review")) {
+        return {
+          kind: "final",
+          text: "{}",
+          parsed: { satisfied: true, feedback: "", reviewerRequests: [] },
+          usage: reportedUsage(5, 2, 0, 7),
+        };
+      }
+      if (request.system.includes("coordinator synthesising")) {
+        return {
+          kind: "final",
+          text: "{}",
+          parsed: { summary: "Synthesis", inlineComments: [], prComments: [] },
+          usage: reportedUsage(20, 10, 0, 30),
+        };
+      }
+      return {
+        kind: "final",
+        text: "{}",
+        parsed: report(),
+        usage: reportedUsage(10, 5, 0, 15),
+      };
+    },
+  );
+}
 
 function report(overrides: Partial<ReviewReport> = {}): ReviewReport {
   return {
@@ -141,6 +181,16 @@ test("validateReport and validateSynthesisDraft enforce report invariants", () =
 
 test("verdict mapping never approves confirmed blocking or incomplete assessments", () => {
   assert.deepEqual(deriveVerdict([report()]), {
+    complete: true,
+    blocking: false,
+    verdict: "approve",
+  });
+  assert.deepEqual(deriveVerdict([report()], { permittedActions: ["comment"] }), {
+    complete: true,
+    blocking: false,
+    verdict: "comment",
+  });
+  assert.deepEqual(deriveVerdict([report()], { permittedActions: ["comment", "approve"] }), {
     complete: true,
     blocking: false,
     verdict: "approve",
@@ -254,9 +304,330 @@ test("review runs all N reviewers, freezes result and records model calls", asyn
     assert.equal(result.cycle.verdict, "approve");
     assert.equal(result.result.complete, true);
     assert.equal(result.result.blocking, false);
+    assert.equal(result.result.evidenceIncomplete, undefined);
     assert.equal(store.listReviewerReports("cycle-1").length, 3);
     assert.equal(store.listModelCalls("cycle-1").length, 5);
     assert.ok(provider.calls.every((call) => call.sessionId.startsWith("cycle-1:")));
+  });
+});
+
+test("watch cycles without approve permission freeze complete reviews as comment", async () => {
+  await withReviewStore("tc-review-watch-verdict-", async (store) => {
+    const skillBundle = await loadSkillBundle(process.cwd());
+    store.createWatch({
+      id: "watch-comment-only",
+      version: 1,
+      reposJson: JSON.stringify(["acme/widget"]),
+      predicateJson: JSON.stringify({ kind: "requested_reviewer" }),
+      permittedActionsJson: JSON.stringify(["comment"]),
+      provenanceJson: JSON.stringify({ text: "monitor" }),
+      state: "active",
+    });
+    store.createWatchActivation({
+      id: "activation-comment-only",
+      watchId: "watch-comment-only",
+      watchVersion: 1,
+      ownerSession: "session-1",
+      configGeneration: 1,
+      profileJson: "{}",
+      frontierJson: "{}",
+      state: "active",
+    });
+    const result = await runReviewCycle({
+      store,
+      github: fakeGithub,
+      provider: cleanProvider(),
+      profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      apiKey: "key",
+      skillBundle,
+      reviewerCount: 1,
+      prUrl: "https://github.com/acme/widget/pull/7",
+      configGeneration: 1,
+      cycleId: "cycle-watch-comment-only",
+      watchId: "watch-comment-only",
+      activationId: "activation-comment-only",
+    });
+    assert.equal(result.status, "frozen");
+    if (result.status !== "frozen") return;
+    assert.equal(result.result.complete, true);
+    assert.equal(result.result.blocking, false);
+    assert.equal(result.result.verdict, "comment");
+    assert.equal(result.cycle.verdict, "comment");
+  });
+});
+
+test("watch review freezes comment-only when watch or activation is inactive", async () => {
+  await withReviewStore("tc-review-watch-inactive-", async (store) => {
+    const skillBundle = await loadSkillBundle(process.cwd());
+    const cases = [
+      { label: "watch-stopped", watchState: "stopped", activationState: "active", includeActivation: true },
+      { label: "activation-stopped", watchState: "active", activationState: "stopped", includeActivation: true },
+      { label: "activation-missing", watchState: "active", activationState: "active", includeActivation: false },
+    ] as const;
+    for (const item of cases) {
+      const watchId = `watch-${item.label}`;
+      const activationId = `activation-${item.label}`;
+      store.createWatch({
+        id: watchId,
+        version: 1,
+        reposJson: JSON.stringify(["acme/widget"]),
+        predicateJson: JSON.stringify({ kind: "requested_reviewer" }),
+        permittedActionsJson: JSON.stringify(["comment", "approve"]),
+        provenanceJson: JSON.stringify({ text: "monitor" }),
+        state: item.watchState,
+      });
+      if (item.includeActivation) {
+        store.createWatchActivation({
+          id: activationId,
+          watchId,
+          watchVersion: 1,
+          ownerSession: "session-1",
+          configGeneration: 1,
+          profileJson: "{}",
+          frontierJson: "{}",
+          state: item.activationState,
+        });
+      }
+      const result = await runReviewCycle({
+        store,
+        github: fakeGithub,
+        provider: cleanProvider(),
+        profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+        apiKey: "key",
+        skillBundle,
+        reviewerCount: 1,
+        prUrl: "https://github.com/acme/widget/pull/7",
+        configGeneration: 1,
+        cycleId: `cycle-inactive-${item.label}`,
+        watchId,
+        ...(item.includeActivation ? { activationId } : {}),
+      });
+      assert.equal(result.status, "frozen");
+      if (result.status !== "frozen") continue;
+      assert.equal(result.result.complete, true);
+      assert.equal(result.result.verdict, "comment");
+      assert.equal(result.cycle.verdict, "comment");
+    }
+  });
+});
+
+test("watch review freezes comment-only when activationId is supplied without watchId", async () => {
+  await withReviewStore("tc-review-activation-only-", async (store) => {
+    const skillBundle = await loadSkillBundle(process.cwd());
+    store.createWatch({
+      id: "watch-activation-only",
+      version: 1,
+      reposJson: JSON.stringify(["acme/widget"]),
+      predicateJson: JSON.stringify({ kind: "requested_reviewer" }),
+      permittedActionsJson: JSON.stringify(["comment", "approve"]),
+      provenanceJson: JSON.stringify({ text: "monitor" }),
+      state: "active",
+    });
+    store.createWatchActivation({
+      id: "activation-only",
+      watchId: "watch-activation-only",
+      watchVersion: 1,
+      ownerSession: "session-1",
+      configGeneration: 1,
+      profileJson: "{}",
+      frontierJson: "{}",
+      state: "active",
+    });
+    const result = await runReviewCycle({
+      store,
+      github: fakeGithub,
+      provider: cleanProvider(),
+      profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      apiKey: "key",
+      skillBundle,
+      reviewerCount: 1,
+      prUrl: "https://github.com/acme/widget/pull/7",
+      configGeneration: 1,
+      cycleId: "cycle-activation-only",
+      activationId: "activation-only",
+    });
+    assert.equal(result.status, "frozen");
+    if (result.status !== "frozen") return;
+    assert.equal(result.result.complete, true);
+    assert.equal(result.result.verdict, "comment");
+    assert.equal(result.cycle.verdict, "comment");
+  });
+});
+
+test("review evidence rejection with a non-object error preserves the original failure", async () => {
+  await withReviewStore("tc-review-evidence-rejection-", async (store) => {
+    const skillBundle = await loadSkillBundle(process.cwd());
+    for (const rejection of [null, "boom", 42] as const) {
+      const activity: string[] = [];
+      let caught: unknown = Symbol("not-caught");
+      try {
+        await runReviewCycle({
+          store,
+          github: {
+            fetchEvidence: async () => {
+              throw rejection;
+            },
+          },
+          provider: cleanProvider(),
+          profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+          apiKey: "key",
+          skillBundle,
+          reviewerCount: 1,
+          prUrl: "https://github.com/acme/widget/pull/7",
+          configGeneration: 1,
+          cycleId: `cycle-evidence-rejection-${String(rejection)}`,
+          onActivity: (event) => activity.push(event.kind),
+        });
+      } catch (error) {
+        caught = error;
+      }
+      assert.equal(caught, rejection);
+      assert.ok(activity.includes("review.failed"));
+    }
+  });
+});
+
+test("review logs bound feedback and draft excerpts to hashed metadata", async () => {
+  await withReviewStore("tc-review-log-metadata-", async (store) => {
+    const skillBundle = await loadSkillBundle(process.cwd());
+    const lines: string[] = [];
+    const logger = createLogger({ level: "debug", sink: (line) => lines.push(line) });
+    let synthesisCalls = 0;
+    let satisfactionCalls = 0;
+    const provider = new FakeProvider(
+      { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      (request) => {
+        if (request.system.includes("Evaluate whether the consolidated review")) {
+          satisfactionCalls += 1;
+          if (satisfactionCalls === 1) {
+            return {
+              kind: "final",
+              text: "{}",
+              parsed: { satisfied: true, feedback: "", reviewerRequests: [] },
+              usage: reportedUsage(5, 2, 0, 7),
+            };
+          }
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: {
+              satisfied: false,
+              feedback:
+                satisfactionCalls === 2
+                  ? "ORDINARY_FEEDBACK_SENTINEL"
+                  : "MAXROUND_FEEDBACK_SENTINEL",
+              reviewerRequests: [{ slot: 1, request: "Recheck" }],
+            },
+            usage: reportedUsage(5, 2, 0, 7),
+          };
+        }
+        if (request.system.includes("coordinator synthesising")) {
+          synthesisCalls += 1;
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: {
+              summary: "Summary",
+              inlineComments: [],
+              prComments:
+                synthesisCalls === 1
+                  ? [
+                      {
+                        criticality: "minor",
+                        title: "Delegated",
+                        explanation: "Draft excerpt",
+                        implications: "Impact",
+                        minimalFix:
+                          "DELEGATED_DRAFT_SENTINEL please investigate whether the cache is stale.",
+                      },
+                    ]
+                  : [],
+            },
+            usage: reportedUsage(20, 10, 0, 30),
+          };
+        }
+        return {
+          kind: "final",
+          text: "{}",
+          parsed: report(),
+          usage: reportedUsage(10, 5, 0, 15),
+        };
+      },
+    );
+    const result = await runReviewCycle({
+      store,
+      github: fakeGithub,
+      provider,
+      profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      apiKey: "key",
+      skillBundle,
+      reviewerCount: 1,
+      prUrl: "https://github.com/acme/widget/pull/7",
+      configGeneration: 1,
+      cycleId: "cycle-log-metadata",
+      logger,
+    });
+    assert.equal(result.status, "failed");
+    if (result.status === "failed") assert.equal(result.reason, "review_not_satisfied");
+    const serialized = lines.join("");
+    assert.ok(!serialized.includes("ORDINARY_FEEDBACK_SENTINEL"));
+    assert.ok(!serialized.includes("MAXROUND_FEEDBACK_SENTINEL"));
+    assert.ok(!serialized.includes("DELEGATED_DRAFT_SENTINEL"));
+    const entries = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+    const delegatedLog = entries.find(
+      (entry) => entry.event === "review.satisfaction_delegated_investigation",
+    );
+    assert.ok(delegatedLog !== undefined);
+    assert.equal(typeof delegatedLog.excerptChars, "number");
+    assert.equal(typeof delegatedLog.excerptHash, "string");
+    assert.equal("excerpt" in delegatedLog, false);
+    const checkedLogs = entries.filter((entry) => entry.event === "review.satisfaction_checked");
+    assert.equal(checkedLogs.length, 3);
+    for (const entry of checkedLogs) {
+      assert.equal(typeof entry.feedbackChars, "number");
+      assert.equal(typeof entry.feedbackHash, "string");
+      assert.equal("feedback" in entry, false);
+    }
+    const followupLogs = entries.filter((entry) => entry.event === "review.followup_requested");
+    assert.equal(followupLogs.length, 2);
+    for (const entry of followupLogs) {
+      assert.equal(typeof entry.feedbackChars, "number");
+      assert.equal(typeof entry.feedbackHash, "string");
+      assert.equal("feedback" in entry, false);
+    }
+    const notSatisfied = entries.find((entry) => entry.event === "review.not_satisfied");
+    assert.ok(notSatisfied !== undefined);
+    assert.equal(typeof notSatisfied.feedbackChars, "number");
+    assert.equal(typeof notSatisfied.feedbackHash, "string");
+    assert.equal("feedback" in notSatisfied, false);
+  });
+});
+
+test("accepted report persistence failures surface review_error without invalid report rows", async () => {
+  await withReviewStore("tc-review-persist-error-", async (store) => {
+    const skillBundle = await loadSkillBundle(process.cwd());
+    store.addReviewerReport = (() => {
+      throw new Error("simulated accepted report persistence failure");
+    }) as typeof store.addReviewerReport;
+    const result = await runReviewCycle({
+      store,
+      github: fakeGithub,
+      provider: cleanProvider(),
+      profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      apiKey: "key",
+      skillBundle,
+      reviewerCount: 1,
+      prUrl: "https://github.com/acme/widget/pull/7",
+      configGeneration: 1,
+      cycleId: "cycle-persist-error",
+    });
+    assert.equal(result.status, "failed");
+    if (result.status !== "failed") return;
+    assert.equal(result.reason, "review_error");
+    assert.equal(result.cycle.status, "failed");
+    assert.equal(result.cycle.verdict, null);
+    assert.ok(result.cycle.resultJson?.includes("review_error"));
+    assert.equal(store.listReviewerReports("cycle-persist-error").length, 0);
   });
 });
 
@@ -521,6 +892,249 @@ test("coordinator follow-up requests revise targeted reviewer reports and re-syn
   });
 });
 
+
+test("failed reviewer report persistence failures surface review_error without follow-up", async () => {
+  await withReviewStore("tc-review-report-insert-", async (store) => {
+    const skillBundle = await loadSkillBundle(process.cwd());
+    let reviewerCalls = 0;
+    const provider = new FakeProvider(
+      { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      (request) => {
+        if (request.system.includes("Evaluate whether the consolidated review")) {
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: { satisfied: true, feedback: "", reviewerRequests: [] },
+            usage: reportedUsage(5, 2, 0, 7),
+          };
+        }
+        if (request.system.includes("coordinator synthesising")) {
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: { summary: "Synthesis", inlineComments: [], prComments: [] },
+            usage: reportedUsage(20, 10, 0, 30),
+          };
+        }
+        reviewerCalls += 1;
+        if (reviewerCalls === 1) throw new Error("simulated reviewer transport failure");
+        return {
+          kind: "final",
+          text: "{}",
+          parsed: report(),
+          usage: reportedUsage(10, 5, 0, 15),
+        };
+      },
+    );
+    const originalAdd = store.addReviewerReport.bind(store);
+    let failed = false;
+    store.addReviewerReport = ((...args: Parameters<typeof store.addReviewerReport>) => {
+      if (!failed) {
+        failed = true;
+        throw new Error("simulated round-zero report insert failure");
+      }
+      return originalAdd(...args);
+    }) as typeof store.addReviewerReport;
+    const result = await runReviewCycle({
+      store,
+      github: fakeGithub,
+      provider,
+      profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      apiKey: "key",
+      skillBundle,
+      reviewerCount: 1,
+      prUrl: "https://github.com/acme/widget/pull/7",
+      configGeneration: 1,
+      cycleId: "cycle-report-insert",
+    });
+    assert.equal(result.status, "failed");
+    if (result.status !== "failed") return;
+    assert.equal(result.reason, "review_error");
+    assert.equal(result.cycle.status, "failed");
+    assert.equal(result.cycle.verdict, null);
+    assert.ok(result.cycle.resultJson?.includes("review_error"));
+    assert.equal(store.listReviewerReports("cycle-report-insert").length, 0);
+    assert.equal(
+      provider.calls.some((call) => call.sessionId.includes(":synthesis:")),
+      false,
+    );
+  });
+});
+
+
+test("reviewer slots finish before a sibling persistence failure fails the cycle", async () => {
+  await withReviewStore("tc-review-sibling-settle-", async (store) => {
+    const skillBundle = await loadSkillBundle(process.cwd());
+    let markSlot2Started = (): void => undefined;
+    const slot2Started = new Promise<void>((resolve) => {
+      markSlot2Started = resolve;
+    });
+    let releaseSlot2 = (): void => undefined;
+    const slot2Gate = new Promise<void>((resolve) => {
+      releaseSlot2 = resolve;
+    });
+    let markSlot1PersistFailed = (): void => undefined;
+    const slot1PersistFailed = new Promise<void>((resolve) => {
+      markSlot1PersistFailed = resolve;
+    });
+    const originalAdd = store.addReviewerReport.bind(store);
+    store.addReviewerReport = ((cycleId, slot, status, reportJson, usageJson) => {
+      if (slot === 1) {
+        markSlot1PersistFailed();
+        throw new Error("simulated slot 1 persistence failure");
+      }
+      return originalAdd(cycleId, slot, status, reportJson, usageJson);
+    }) as typeof store.addReviewerReport;
+    const provider = new FakeProvider(
+      { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      async (request, _apiKey, sessionId) => {
+        if (request.system.includes("Evaluate whether the consolidated review")) {
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: { satisfied: true, feedback: "", reviewerRequests: [] },
+            usage: reportedUsage(5, 2, 0, 7),
+          };
+        }
+        if (request.system.includes("coordinator synthesising")) {
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: { summary: "Synthesis", inlineComments: [], prComments: [] },
+            usage: reportedUsage(20, 10, 0, 30),
+          };
+        }
+        if (sessionId.includes(":reviewer:2:")) {
+          markSlot2Started();
+          await slot2Gate;
+        }
+        return {
+          kind: "final",
+          text: "{}",
+          parsed: report(),
+          usage: reportedUsage(10, 5, 0, 15),
+        };
+      },
+    );
+    const runPromise = runReviewCycle({
+      store,
+      github: fakeGithub,
+      provider,
+      profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      apiKey: "key",
+      skillBundle,
+      reviewerCount: 2,
+      prUrl: "https://github.com/acme/widget/pull/7",
+      configGeneration: 1,
+      cycleId: "cycle-sibling-settle",
+    });
+    await slot2Started;
+    await slot1PersistFailed;
+    const pending = await Promise.race([
+      runPromise,
+      new Promise<"pending">((resolve) => setTimeout(() => resolve("pending"), 25)),
+    ]);
+    assert.equal(pending, "pending");
+    releaseSlot2();
+    const result = await runPromise;
+    assert.equal(result.status, "failed");
+    if (result.status !== "failed") return;
+    assert.equal(result.reason, "review_error");
+    assert.ok(
+      store
+        .listReviewerReports("cycle-sibling-settle")
+        .some((entry) => entry.slot === 2 && entry.status === "accepted"),
+    );
+  });
+});
+
+test("compaction usage callbacks persist model calls and surface store failures", async () => {
+  await withReviewStore("tc-review-compaction-usage-", async (store) => {
+    const profile = { provider: "opencode-go" as const, model: "deepseek-v4.1-flash" as const };
+    store.createCycle({
+      id: "cycle-compaction-usage",
+      repoFullName: "acme/widget",
+      prNumber: 7,
+      headSha: "head",
+      baseSha: "base",
+      comparisonFingerprint: "fp",
+      profileJson: JSON.stringify(profile),
+      configGeneration: 1,
+      executionEpoch: "exec",
+      contextEpoch: "ctx",
+      contextRevision: 0,
+      status: "running",
+      pinJson: "{}",
+    });
+    const provider: Provider = {
+      capabilities: {
+        provider: "opencode-go",
+        apiFamily: "openai-completions",
+        endpoint: "https://example.invalid",
+        model: "small-model",
+        effort: "",
+        contextWindow: 2700,
+        maxOutputTokens: 100,
+        adapterContractVersion: "1",
+        strictSchemaRequired: true,
+        requiresReasoningReplay: false,
+      },
+      async complete(request): Promise<ProviderResult> {
+        if (request.system.includes("Summarise the older conversation")) {
+          return {
+            kind: "final",
+            text: "short checkpoint",
+            parsed: undefined,
+            usage: reportedUsage(3, 4, 0, 7),
+          };
+        }
+        return { kind: "final", text: "final", parsed: undefined, usage: reportedUsage(1, 1, 0, 2) };
+      },
+    };
+    const request = {
+      profile,
+      system: "sys",
+      messages: [
+        { role: "user" as const, content: "a".repeat(600) },
+        { role: "assistant" as const, content: "b".repeat(600) },
+        { role: "user" as const, content: "r".repeat(600) },
+        { role: "assistant" as const, content: "s".repeat(600) },
+      ],
+    };
+    const recordUsage = (usage: TokenUsage): void => {
+      store.recordModelCall({
+        cycleId: "cycle-compaction-usage",
+        profileJson: JSON.stringify(profile),
+        apiFamily: provider.capabilities.apiFamily,
+        adapterContractVersion: provider.capabilities.adapterContractVersion,
+        executionEpoch: "exec",
+        contextEpoch: "ctx",
+        contextRevision: 0,
+        attemptNo: 1,
+        outcome: "compacted",
+        usageJson: JSON.stringify(usage),
+      });
+    };
+    const result = await completeGuarded(provider, request, "key", "session-ledger", undefined, {
+      onCompactionUsage: recordUsage,
+    });
+    assert.equal(result.kind, "final");
+    const rows = store.listModelCalls("cycle-compaction-usage");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0]?.outcome, "compacted");
+    assert.equal(rows[0]?.reviewer_slot, null);
+    store.recordModelCall = (() => {
+      throw new Error("simulated compaction ledger failure");
+    }) as typeof store.recordModelCall;
+    await assert.rejects(
+      async () =>
+        await completeGuarded(provider, request, "key", "session-ledger-fail", undefined, {
+          onCompactionUsage: recordUsage,
+        }),
+      /simulated compaction ledger failure/,
+    );
+  });
+});
 
 test("delegating investigation comments are detected and rejected through coordinator follow-up", async () => {
   assert.equal(
@@ -1213,7 +1827,7 @@ test("report and synthesis validation trim surrounding path whitespace", () => {
   });
   assert.equal(report.findings[0]?.path, "src/a.ts");
   const draft = validateSynthesisDraft({
-    summary: "Summary",
+    summary: "  Summary  ",
     inlineComments: [
       {
         path: "  src/a.ts  ",
@@ -1228,6 +1842,7 @@ test("report and synthesis validation trim surrounding path whitespace", () => {
     ],
     prComments: [],
   });
+  assert.equal(draft.summary, "Summary");
   assert.equal(draft.inlineComments[0]?.path, "src/a.ts");
 });
 
@@ -1418,4 +2033,617 @@ test("legacy report validation permits historical empty evidence arrays", () => 
   );
   assert.deepEqual(report.findings[0]?.evidence, []);
   assert.equal(report.findings[0]?.criticality, "minor");
+});
+
+
+test("evidence text labels base SHA honestly as not a computed merge base", () => {
+  const text = buildEvidenceText({ ...evidence(), mergeBaseSha: "base-sha-value" });
+  assert.ok(text.includes("Base SHA (merge base not computed): base-sha-value"));
+  assert.ok(!text.includes("Merge base SHA:"));
+  assert.equal(text.split("\n").filter((line) => line.startsWith("Base SHA:")).length, 0);
+});
+
+test("provider rejection during synthesis finishes the cycle as failed", async () => {
+  await withReviewStore("tc-review-provider-throw-", async (store) => {
+    const skillBundle = await loadSkillBundle(process.cwd());
+    const provider = new FakeProvider(
+      { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      (request) => {
+        if (request.system.includes("Evaluate whether the consolidated review")) {
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: { satisfied: true, feedback: "", reviewerRequests: [] },
+            usage: reportedUsage(5, 2, 0, 7),
+          };
+        }
+        const isReviewer = request.messages.some((message) =>
+          message.content.startsWith("Pull request evidence:"),
+        );
+        if (isReviewer) {
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: report(),
+            usage: reportedUsage(10, 5, 0, 15),
+          };
+        }
+        throw new Error("provider rejected synthesis");
+      },
+    );
+    const result = await runReviewCycle({
+      store,
+      github: fakeGithub,
+      provider,
+      profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      apiKey: "key",
+      skillBundle,
+      reviewerCount: 1,
+      prUrl: "https://github.com/acme/widget/pull/7",
+      configGeneration: 1,
+      cycleId: "cycle-provider-throw",
+    });
+    assert.equal(result.status, "failed");
+    if (result.status === "failed") assert.equal(result.reason, "synthesis_failed");
+    assert.equal(store.getCycle("cycle-provider-throw")?.status, "failed");
+  });
+});
+
+test("follow-up malformed object does not replace the last accepted previous report", async () => {
+  await withReviewStore("tc-review-malformed-object-followup", async (store) => {
+    const skillBundle = await loadSkillBundle(process.cwd());
+    let satisfactionCalls = 0;
+    let reviewerCalls = 0;
+    const provider = new FakeProvider(
+      { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      (request) => {
+        if (request.system.includes("Evaluate whether the consolidated review")) {
+          satisfactionCalls += 1;
+          return {
+            kind: "final",
+            text: "{}",
+            parsed:
+              satisfactionCalls === 1
+                ? {
+                    satisfied: false,
+                    feedback: "Recheck.",
+                    reviewerRequests: [{ slot: 1, request: "Recheck" }],
+                  }
+                : { satisfied: true, feedback: "", reviewerRequests: [] },
+            usage: reportedUsage(5, 2, 0, 7),
+          };
+        }
+        if (request.system.includes("coordinator synthesising")) {
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: { summary: "Summary", inlineComments: [], prComments: [] },
+            usage: reportedUsage(20, 10, 0, 30),
+          };
+        }
+        reviewerCalls += 1;
+        if (reviewerCalls === 2) {
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: {
+              assessment: "complete",
+              gaps: [],
+              findings: [{ id: "raw-invalid" }],
+            },
+            usage: reportedUsage(10, 5, 0, 15),
+          };
+        }
+        return {
+          kind: "final",
+          text: "{}",
+          parsed: report({ findings: [] }),
+          usage: reportedUsage(10, 5, 0, 15),
+        };
+      },
+    );
+    const result = await runReviewCycle({
+      store,
+      github: fakeGithub,
+      provider,
+      profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      apiKey: "key",
+      skillBundle,
+      reviewerCount: 1,
+      prUrl: "https://github.com/acme/widget/pull/7",
+      configGeneration: 1,
+      cycleId: "cycle-malformed-object-followup",
+    });
+    assert.equal(result.status, "frozen");
+    const followups = provider.calls.filter((call) =>
+      call.request.system.includes("follow-up round"),
+    );
+    assert.ok(followups.length >= 2);
+    for (const call of followups) {
+      for (const message of call.request.messages) {
+        assert.ok(!message.content.includes("raw-invalid"));
+      }
+    }
+  });
+});
+
+test("incomplete files, discussion or CI evidence cannot freeze a complete approve result", async () => {
+  await withReviewStore("tc-review-incomplete-evidence", async (store) => {
+    const skillBundle = await loadSkillBundle(process.cwd());
+    const provider = new FakeProvider(
+      { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      (request) => {
+        if (request.system.includes("Evaluate whether the consolidated review")) {
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: { satisfied: true, feedback: "", reviewerRequests: [] },
+            usage: reportedUsage(5, 2, 0, 7),
+          };
+        }
+        if (request.system.includes("coordinator synthesising")) {
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: { summary: "Summary", inlineComments: [], prComments: [] },
+            usage: reportedUsage(20, 10, 0, 30),
+          };
+        }
+        return {
+          kind: "final",
+          text: "{}",
+          parsed: report({ findings: [] }),
+          usage: reportedUsage(10, 5, 0, 15),
+        };
+      },
+    );
+    const cases: Array<[string, Partial<PullEvidence>]> = [
+      ["files", { filesComplete: false }],
+      ["discussion", { discussionComplete: false }],
+      ["ci", { ci: { status: "unavailable", error: "permission_denied" } }],
+    ];
+    for (const [label, overrides] of cases) {
+      const github = { fetchEvidence: async () => ({ ...evidence(), ...overrides }) };
+      const result = await runReviewCycle({
+        store,
+        github,
+        provider,
+        profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+        apiKey: "key",
+        skillBundle,
+        reviewerCount: 1,
+        prUrl: "https://github.com/acme/widget/pull/7",
+        configGeneration: 1,
+        cycleId: `cycle-incomplete-${label}`,
+      });
+      assert.equal(result.status, "frozen");
+      if (result.status !== "frozen") continue;
+      assert.equal(result.result.complete, false);
+      assert.equal(result.cycle.verdict, "comment");
+      assert.equal(result.result.verdict, "comment");
+    }
+  });
+});
+
+test("deriveVerdict keeps incomplete evidence comment-only", () => {
+  assert.deepEqual(deriveVerdict([report()], { evidenceComplete: false }), {
+    complete: false,
+    blocking: false,
+    verdict: "comment",
+  });
+});
+
+test("provider thrown errors keep their message in logs and failed cycle detail", async () => {
+  await withReviewStore("tc-review-provider-message", async (store) => {
+    const skillBundle = await loadSkillBundle(process.cwd());
+    const entries: Array<{ event: string; fields?: Record<string, unknown> }> = [];
+    const logger: Logger = {
+      debug() {},
+      info() {},
+      warn() {},
+      error(event, fields) {
+        entries.push({ event, ...(fields === undefined ? {} : { fields }) });
+      },
+      child() {
+        return logger;
+      },
+    };
+    const provider = new FakeProvider(
+      { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      (request) => {
+        if (request.system.includes("Evaluate whether the consolidated review")) {
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: { satisfied: true, feedback: "", reviewerRequests: [] },
+            usage: reportedUsage(5, 2, 0, 7),
+          };
+        }
+        if (request.system.includes("coordinator synthesising")) {
+          throw new Error("custom synthesis explosion");
+        }
+        return {
+          kind: "final",
+          text: "{}",
+          parsed: report({ findings: [] }),
+          usage: reportedUsage(10, 5, 0, 15),
+        };
+      },
+    );
+    const result = await runReviewCycle({
+      store,
+      github: fakeGithub,
+      provider,
+      profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      apiKey: "key",
+      skillBundle,
+      reviewerCount: 1,
+      prUrl: "https://github.com/acme/widget/pull/7",
+      configGeneration: 1,
+      cycleId: "cycle-provider-message",
+      logger,
+    });
+    assert.equal(result.status, "failed");
+    if (result.status === "failed") assert.equal(result.reason, "synthesis_failed");
+    assert.ok(
+      entries.some(
+        (entry) =>
+          entry.event === "review.provider_call_threw" &&
+          String(entry.fields?.errorMessage ?? "").includes("custom synthesis explosion"),
+      ),
+    );
+    assert.ok(
+      store.getCycle("cycle-provider-message")?.resultJson?.includes("custom synthesis explosion"),
+    );
+  });
+});
+
+
+test("CI annotation and log gaps make evidence incomplete and block approval", async () => {
+  const partialCi = {
+    status: "available" as const,
+    totalCount: 3,
+    passedCount: 0,
+    failedCount: 3,
+    cancelledCount: 0,
+    pendingCount: 0,
+    skippedCount: 0,
+    complete: true,
+    statusesComplete: true,
+    statuses: [],
+    checkRuns: [
+      {
+        id: "ann-error",
+        name: "annotation error",
+        status: "completed",
+        conclusion: "failure",
+        annotations: [],
+        annotationsComplete: false,
+        annotationError: "permission_denied",
+        log: { status: "unavailable" as const, error: "permission_denied" },
+      },
+      {
+        id: "ann-truncated",
+        name: "annotation truncated",
+        status: "completed",
+        conclusion: "failure",
+        annotations: [],
+        annotationsComplete: false,
+        log: { status: "available" as const, excerpt: "failure log" },
+      },
+      {
+        id: "log-budget",
+        name: "log budget",
+        status: "completed",
+        conclusion: "failure",
+        annotations: [],
+        annotationsComplete: true,
+        log: { status: "not_attempted" as const },
+      },
+    ],
+  };
+  const partialEvidence = { ...evidence(), ci: partialCi };
+  const completeness = evaluateEvidenceCompleteness(partialEvidence);
+  assert.equal(completeness.complete, false);
+  for (const reason of [
+    "annotation_error:ann-error",
+    "log_unavailable:ann-error",
+    "annotation_incomplete:ann-truncated",
+    "log_not_attempted:log-budget",
+  ]) {
+    assert.ok(completeness.reasons.includes(reason), JSON.stringify(completeness.reasons));
+  }
+  assert.deepEqual(
+    deriveVerdict([report()], { evidenceComplete: completeness.complete }),
+    { complete: false, blocking: false, verdict: "comment" },
+  );
+
+  await withReviewStore("tc-review-ci-gaps-", async (store) => {
+    const skillBundle = await loadSkillBundle(process.cwd());
+    const provider = new FakeProvider(
+      { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      (request) => {
+        if (request.system.includes("Evaluate whether the consolidated review")) {
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: { satisfied: true, feedback: "", reviewerRequests: [] },
+            usage: reportedUsage(5, 2, 0, 7),
+          };
+        }
+        if (request.system.includes("coordinator synthesising")) {
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: { summary: "Summary", inlineComments: [], prComments: [] },
+            usage: reportedUsage(20, 10, 0, 30),
+          };
+        }
+        return {
+          kind: "final",
+          text: "{}",
+          parsed: report({ findings: [] }),
+          usage: reportedUsage(10, 5, 0, 15),
+        };
+      },
+    );
+    const result = await runReviewCycle({
+      store,
+      github: { fetchEvidence: async () => partialEvidence },
+      provider,
+      profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      apiKey: "key",
+      skillBundle,
+      reviewerCount: 1,
+      prUrl: "https://github.com/acme/widget/pull/7",
+      configGeneration: 1,
+      cycleId: "cycle-ci-gaps",
+    });
+    assert.equal(result.status, "frozen");
+    if (result.status !== "frozen") return;
+    assert.equal(result.result.complete, false);
+    assert.equal(result.result.verdict, "comment");
+    assert.equal(result.cycle.verdict, "comment");
+    for (const reason of [
+      "annotation_error:ann-error",
+      "log_unavailable:ann-error",
+      "annotation_incomplete:ann-truncated",
+      "log_not_attempted:log-budget",
+    ]) {
+      assert.ok(result.result.evidenceIncomplete?.includes(reason), JSON.stringify(result.result));
+    }
+    const persisted = JSON.parse(result.cycle.resultJson ?? "{}") as Record<string, unknown>;
+    assert.deepEqual(persisted.evidenceIncomplete, result.result.evidenceIncomplete);
+  });
+});
+
+test("pending CI checks and commit statuses keep evidence incomplete and verdict comment-only", () => {
+  const pendingEvidence: PullEvidence = {
+    ...evidence(),
+    ci: {
+      status: "available",
+      totalCount: 2,
+      passedCount: 0,
+      failedCount: 0,
+      cancelledCount: 0,
+      pendingCount: 1,
+      skippedCount: 0,
+      complete: true,
+      statusesComplete: true,
+      statuses: [{ context: "ci/pending", state: "pending" }],
+      checkRuns: [
+        {
+          id: "pending-1",
+          name: "CI / pending",
+          status: "in_progress",
+          conclusion: null,
+          annotations: [],
+          annotationsComplete: true,
+          log: { status: "not_attempted" },
+        },
+      ],
+    },
+  };
+  const completeness = evaluateEvidenceCompleteness(pendingEvidence);
+  assert.equal(completeness.complete, false);
+  assert.ok(completeness.reasons.includes("check_pending:pending-1"));
+  assert.ok(completeness.reasons.includes("status_pending:ci/pending"));
+  assert.deepEqual(deriveVerdict([report()], { evidenceComplete: completeness.complete }), {
+    complete: false,
+    blocking: false,
+    verdict: "comment",
+  });
+});
+
+test("deriveVerdict never approves an empty report list", () => {
+  assert.deepEqual(deriveVerdict([]), {
+    complete: false,
+    blocking: false,
+    verdict: "comment",
+  });
+});
+
+test("evidence_fetched activity bounds fileNames while reporting total files", async () => {
+  await withReviewStore("tc-review-activity-bound-", async (store) => {
+    const skillBundle = await loadSkillBundle(process.cwd());
+    const base = evidence();
+    const files = Array.from({ length: 25 }, (_, index) => ({
+      filename: `src/file-${index}.ts`,
+      status: "modified",
+      additions: 1,
+      deletions: 0,
+      changes: 1,
+      patch: "@@ -1 +1 @@\n-old\n+new",
+    }));
+    const manyFilesEvidence: PullEvidence = {
+      ...base,
+      files,
+      comparisonFingerprint: comparisonFingerprintFrom({
+        baseSha: base.baseSha,
+        headSha: base.headSha,
+        files,
+      }),
+    };
+    const events: Array<{ readonly kind: string; readonly fileNames?: readonly string[]; readonly files?: number }> = [];
+    const provider = new FakeProvider(
+      { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      (request) => {
+        if (request.system.includes("Evaluate whether the consolidated review")) {
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: { satisfied: true, feedback: "", reviewerRequests: [] },
+            usage: reportedUsage(5, 2, 0, 7),
+          };
+        }
+        if (request.system.includes("coordinator synthesising")) {
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: { summary: "Summary", inlineComments: [], prComments: [] },
+            usage: reportedUsage(20, 10, 0, 30),
+          };
+        }
+        return {
+          kind: "final",
+          text: "{}",
+          parsed: report({ findings: [] }),
+          usage: reportedUsage(10, 5, 0, 15),
+        };
+      },
+    );
+    const result = await runReviewCycle({
+      store,
+      github: { fetchEvidence: async () => manyFilesEvidence },
+      provider,
+      profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      apiKey: "key",
+      skillBundle,
+      reviewerCount: 1,
+      prUrl: "https://github.com/acme/widget/pull/7",
+      configGeneration: 1,
+      cycleId: "cycle-activity-bound",
+      onActivity: (event) => {
+        if (event.kind === "review.evidence_fetched") {
+          events.push({
+            kind: event.kind,
+            fileNames: event.fileNames,
+            files: event.files,
+          });
+        }
+      },
+    });
+    assert.equal(result.status, "frozen");
+    assert.equal(events.length, 1);
+    assert.equal(events[0]?.files, 25);
+    assert.equal(events[0]?.fileNames?.length, 20);
+  });
+});
+
+test("invalid provider response errors map to incomplete rather than unsupported", async () => {
+  await withReviewStore("tc-review-provider-map-", async (store) => {
+    const skillBundle = await loadSkillBundle(process.cwd());
+    const provider = new FakeProvider(
+      { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      (request) => {
+        if (request.system.includes("Evaluate whether the consolidated review")) {
+          throw new ProviderError("invalid_provider_response", "malformed satisfaction payload");
+        }
+        if (request.system.includes("coordinator synthesising")) {
+          return {
+            kind: "final",
+            text: "{}",
+            parsed: { summary: "Summary", inlineComments: [], prComments: [] },
+            usage: reportedUsage(20, 10, 0, 30),
+          };
+        }
+        return {
+          kind: "final",
+          text: "{}",
+          parsed: report({ findings: [] }),
+          usage: reportedUsage(10, 5, 0, 15),
+        };
+      },
+    );
+    const result = await runReviewCycle({
+      store,
+      github: fakeGithub,
+      provider,
+      profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+      apiKey: "key",
+      skillBundle,
+      reviewerCount: 1,
+      prUrl: "https://github.com/acme/widget/pull/7",
+      configGeneration: 1,
+      cycleId: "cycle-provider-map",
+    });
+    assert.equal(result.status, "failed");
+    if (result.status !== "failed") return;
+    assert.equal(result.reason, "satisfaction_check_failed");
+    const detail = JSON.parse(result.cycle.resultJson ?? "{}") as Record<string, unknown>;
+    assert.equal(detail.detail, "incomplete");
+    assert.ok(
+      store
+        .listModelCalls("cycle-provider-map")
+        .some((call) => call.outcome === "incomplete"),
+    );
+  });
+});
+
+test("successful and non-required check runs do not require log evidence", () => {
+  const ev: PullEvidence = {
+    ...evidence(),
+    ci: {
+      status: "available",
+      totalCount: 3,
+      passedCount: 2,
+      failedCount: 0,
+      cancelledCount: 1,
+      pendingCount: 0,
+      skippedCount: 0,
+      complete: true,
+      statusesComplete: true,
+      statuses: [],
+      checkRuns: [
+        {
+          id: "success-not-attempted",
+          name: "passed",
+          status: "completed",
+          conclusion: "success",
+          annotations: [],
+          annotationsComplete: true,
+          log: { status: "not_attempted" },
+        },
+        {
+          id: "success-unavailable",
+          name: "passed two",
+          status: "completed",
+          conclusion: "success",
+          annotations: [],
+          annotationsComplete: true,
+          log: { status: "unavailable", error: "permission_denied" },
+        },
+        {
+          id: "cancelled-unavailable",
+          name: "cancelled",
+          status: "completed",
+          conclusion: "cancelled",
+          annotations: [],
+          annotationsComplete: true,
+          log: { status: "unavailable", error: "permission_denied" },
+        },
+      ],
+    },
+  };
+  assert.deepEqual(evaluateEvidenceCompleteness(ev), { complete: true, reasons: [] });
+  const text = buildEvidenceText(ev);
+  assert.ok(!text.includes("log excerpt not attempted"));
+  assert.ok(!text.includes("log excerpt unavailable"));
+});
+
+
+test("delegated investigation guard catches you-should and ask-developer phrasing", () => {
+  assert.equal(containsDelegatedInvestigation({ explanation: "You should investigate why the build fails." }), true);
+  assert.equal(containsDelegatedInvestigation({ explanation: "Please ask the developer to investigate the failure." }), true);
+  assert.equal(containsDelegatedInvestigation({ minimalFix: "Check the input before parsing it." }), false);
 });

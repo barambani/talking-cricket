@@ -1,8 +1,8 @@
-import { randomUUID } from "node:crypto";
-import { isRecord } from "./json.ts";
+import { createHash, randomUUID } from "node:crypto";
+import { isRecord, parseStringArrayJson } from "./json.ts";
 import { MAX_REVIEWER_COUNT, isValidReviewerCount, type ModelProfile } from "./config.ts";
 import { coordinatorInstructions, reviewInstructions, type SkillBundle } from "./skills.ts";
-import { parsePrUrl, type PullEvidence } from "./github.ts";
+import { isWatchAction, parsePrUrl, type CheckRunEvidence, type PullEvidence } from "./github.ts";
 import {
   COMMENT_REQUIRED_FIELDS,
   COMMENT_TEXT_FIELDS,
@@ -14,8 +14,17 @@ import {
   type ProposedInlineComment,
   type ProposedPrComment,
 } from "./findings.ts";
-import { completeGuarded, type CompletionOptions, type Provider, type JsonSchema, type TokenUsage } from "./providers.ts";
-import type { Store, CycleRecord, ReviewerReportRecord } from "./store.ts";
+import {
+  ProviderError,
+  completeGuarded,
+  emptyUsage,
+  type CompletionOptions,
+  type Provider,
+  type ProviderResult,
+  type JsonSchema,
+  type TokenUsage,
+} from "./providers.ts";
+import { StoreError, type Store, type CycleRecord, type ReviewerReportRecord } from "./store.ts";
 import { NOOP_LOGGER, type Logger } from "./log.ts";
 import type { ActivityEvent } from "./activity.ts";
 import { estimateTokens } from "./context.ts";
@@ -58,6 +67,15 @@ export class ReviewValidationError extends Error {
     super(`report_invalid: ${message}`);
     this.name = "ReviewValidationError";
   }
+}
+
+const MAX_ACTIVITY_FILE_NAMES = 20;
+
+function textMetadata(text: string): { readonly chars: number; readonly hash: string } {
+  return {
+    chars: text.length,
+    hash: createHash("sha256").update(text).digest("hex").slice(0, 16),
+  };
 }
 
 const investigationRule =
@@ -197,10 +215,16 @@ function validateSatisfaction(raw: unknown, reviewerCount: number): Satisfaction
     if (typeof item.request !== "string" || item.request.trim().length === 0) {
       throw new ReviewValidationError("reviewer request text is required");
     }
+    if (item.request.trim().length > 2000) {
+      throw new ReviewValidationError("reviewer request text exceeds 2000 characters");
+    }
     seenSlots.add(item.slot);
     requests.push({ slot: item.slot, request: item.request.trim() });
   }
   const feedback = raw.feedback.trim();
+  if (feedback.length > 20_000) {
+    throw new ReviewValidationError("feedback exceeds 20000 characters");
+  }
   if (raw.satisfied && (feedback.length > 0 || requests.length > 0)) {
     throw new ReviewValidationError("satisfied decision must have empty feedback and no reviewerRequests");
   }
@@ -213,9 +237,20 @@ function validateSatisfaction(raw: unknown, reviewerCount: number): Satisfaction
 const delegationAction =
   "(?:investigate|triage|find\\s+out\\s+(?:whether|why)|determine\\s+(?:whether|if)|reproduce\\b)";
 const delegatedInvestigationPattern = new RegExp(
-  `\\bif\\s+(?:it|this|the\\s+[a-z]+)\\s+reproduces\\b|\\bplease\\s+(?:investigate|triage|find\\s+out\\s+(?:whether|why))\\b|\\b(?:reviewer|developer|reader|author|maintainer|operator|someone)\\s+(?:should|must|needs?\\s+to|need\\s+to)\\s+${delegationAction}\\b|(?:^|[.!?]\\s+|\\n)\\s*investigate\\s+(?:why|whether|this|the)\\b`,
+  `\\bif\\s+(?:it|this|the\\s+[a-z]+)\\s+reproduces\\b|\\bplease\\s+(?:investigate|triage|find\\s+out\\s+(?:whether|why))\\b|\\b(?:reviewer|developer|reader|author|maintainer|operator|someone)\\s+(?:should|must|needs?\\s+to|need\\s+to)\\s+${delegationAction}\\b|\\byou\\s+(?:should|must|need\\s+to)\\s+(?:investigate|triage|find\\s+out\\s+(?:whether|why))|\\bask\\s+(?:the\\s+)?(?:developer|reviewer|author|reader|maintainer|operator)\\s+to\\s+${delegationAction}\\b|(?:^|[.!?]\\s+|\\n)\\s*investigate\\s+(?:why|whether|this|the)\\b`,
   "i",
 );
+
+function delegatedInvestigationField(comment: {
+  readonly title?: string;
+  readonly explanation?: string;
+  readonly implications?: string;
+  readonly minimalFix?: string;
+}): string | undefined {
+  return [comment.title, comment.explanation, comment.implications, comment.minimalFix].find(
+    (text) => text !== undefined && delegatedInvestigationPattern.test(text),
+  );
+}
 
 export function containsDelegatedInvestigation(comment: {
   readonly title?: string;
@@ -223,14 +258,13 @@ export function containsDelegatedInvestigation(comment: {
   readonly implications?: string;
   readonly minimalFix?: string;
 }): boolean {
-  return [comment.title, comment.explanation, comment.implications, comment.minimalFix].some(
-    (text) => text !== undefined && delegatedInvestigationPattern.test(text),
-  );
+  return delegatedInvestigationField(comment) !== undefined;
 }
 
 function findDelegatedInvestigation(draft: SynthesisResult): string | undefined {
   for (const comment of [...draft.inlineComments, ...draft.prComments]) {
-    if (containsDelegatedInvestigation(comment)) return comment.minimalFix || comment.explanation || comment.title;
+    const field = delegatedInvestigationField(comment);
+    if (field !== undefined) return field;
   }
   return undefined;
 }
@@ -242,6 +276,9 @@ function requireNonEmptyString(value: unknown, message: string): string {
   return value;
 }
 
+const MAX_COMMENT_TITLE_LENGTH = 500;
+const MAX_COMMENT_FIELD_LENGTH = 20_000;
+
 function validateCommentFields(item: Record<string, unknown>, label: string): ProposedPrComment {
   if (!isCriticality(item.criticality)) {
     throw new ReviewValidationError(`${label} criticality is invalid`);
@@ -249,6 +286,10 @@ function validateCommentFields(item: Record<string, unknown>, label: string): Pr
   for (const field of COMMENT_TEXT_FIELDS) {
     if (!isNonEmptyCommentText(item[field])) {
       throw new ReviewValidationError(`${label} ${field} is required`);
+    }
+    const limit = field === "title" ? MAX_COMMENT_TITLE_LENGTH : MAX_COMMENT_FIELD_LENGTH;
+    if ((item[field] as string).length > limit) {
+      throw new ReviewValidationError(`${label} ${field} exceeds ${limit} characters`);
     }
   }
   return {
@@ -360,7 +401,12 @@ function previousReportPayload(reportJson: string | undefined): string {
   if (reportJson === undefined) return "{}";
   const parsed = parseStoredReport(reportJson);
   if (isRecord(parsed) && parsed.error !== undefined) {
-    const previous = isRecord(parsed.raw) ? parsed.raw : parsed.previous;
+    const previous =
+      parsed.previous !== undefined
+        ? parsed.previous
+        : isRecord(parsed.raw)
+          ? parsed.raw
+          : undefined;
     return previous === undefined ? "{}" : JSON.stringify(previous);
   }
   return reportJson;
@@ -370,6 +416,9 @@ export function validateSynthesisDraft(raw: unknown): SynthesisResult {
   if (!isRecord(raw)) throw new ReviewValidationError("synthesis draft must be an object");
   if (typeof raw.summary !== "string" || raw.summary.trim().length === 0) {
     throw new ReviewValidationError("synthesis summary must be non-empty");
+  }
+  if (raw.summary.length > MAX_COMMENT_FIELD_LENGTH) {
+    throw new ReviewValidationError(`synthesis summary exceeds ${MAX_COMMENT_FIELD_LENGTH} characters`);
   }
   if (!Array.isArray(raw.inlineComments)) {
     throw new ReviewValidationError("inlineComments must be an array");
@@ -403,18 +452,83 @@ export function validateSynthesisDraft(raw: unknown): SynthesisResult {
     if (!isRecord(item)) throw new ReviewValidationError("PR comment must be an object");
     prComments.push(validateCommentFields(item, "PR comment"));
   }
-  return { summary: raw.summary, inlineComments, prComments };
+  return { summary: raw.summary.trim(), inlineComments, prComments };
 }
 
-export function deriveVerdict(reports: readonly ReviewReport[]): DerivedVerdict {
-  const complete = reports.every((report) => report.assessment === "complete");
+export interface EvidenceCompleteness {
+  readonly complete: boolean;
+  readonly reasons: readonly string[];
+}
+
+function requiresLogEvidence(run: CheckRunEvidence): boolean {
+  return (
+    run.status === "completed" &&
+    run.conclusion !== null &&
+    run.conclusion !== "success" &&
+    run.conclusion !== "cancelled" &&
+    run.conclusion !== "neutral" &&
+    run.conclusion !== "skipped"
+  );
+}
+
+export function evaluateEvidenceCompleteness(evidence: PullEvidence): EvidenceCompleteness {
+  const reasons: string[] = [];
+  if (!evidence.filesComplete) reasons.push("files_incomplete");
+  if (!evidence.discussionComplete) reasons.push("discussion_incomplete");
+  if (evidence.ci !== undefined) {
+    if (evidence.ci.status === "unavailable") {
+      reasons.push(`ci_unavailable:${evidence.ci.error}`);
+    } else {
+      if (!evidence.ci.complete) reasons.push("ci_incomplete");
+      if (!evidence.ci.statusesComplete) reasons.push("commit_statuses_incomplete");
+      for (const run of evidence.ci.checkRuns) {
+        if (run.status !== "completed" || run.conclusion === null) {
+          reasons.push(`check_pending:${run.id}`);
+        }
+        if (run.annotationError !== undefined) {
+          reasons.push(`annotation_error:${run.id}`);
+        } else if (!run.annotationsComplete) {
+          reasons.push(`annotation_incomplete:${run.id}`);
+        }
+        if (requiresLogEvidence(run)) {
+          if (run.log.status === "unavailable") {
+            reasons.push(`log_unavailable:${run.id}`);
+          } else if (run.log.status === "not_attempted") {
+            reasons.push(`log_not_attempted:${run.id}`);
+          }
+        }
+      }
+      for (const status of evidence.ci.statuses) {
+        if (status.state === "pending") {
+          reasons.push(`status_pending:${status.context}`);
+        }
+      }
+    }
+  }
+  return { complete: reasons.length === 0, reasons };
+}
+
+export function deriveVerdict(
+  reports: readonly ReviewReport[],
+  options: {
+    readonly evidenceComplete?: boolean;
+    readonly permittedActions?: readonly string[];
+  } = {},
+): DerivedVerdict {
+  const evidenceComplete = options.evidenceComplete !== false;
+  const approvePermitted =
+    options.permittedActions === undefined || options.permittedActions.includes("approve");
+  const complete =
+    evidenceComplete &&
+    reports.length > 0 &&
+    reports.every((report) => report.assessment === "complete");
   const blocking = reports.some((report) =>
     report.findings.some((finding) => finding.criticality === "critical"),
   );
   return {
     complete,
     blocking,
-    verdict: complete && !blocking ? "approve" : "comment",
+    verdict: complete && !blocking && approvePermitted ? "approve" : "comment",
   };
 }
 
@@ -424,9 +538,8 @@ export function buildEvidenceText(evidence: PullEvidence): string {
   lines.push(`PR: #${evidence.number} — ${evidence.title}`);
   lines.push(`Author: ${evidence.userLogin}`);
   lines.push(`State: ${evidence.state}${evidence.draft ? " (draft)" : ""}${evidence.merged ? " (merged)" : ""}`);
-  lines.push(`Base SHA: ${evidence.baseSha}`);
   lines.push(`Head SHA: ${evidence.headSha}`);
-  lines.push(`Merge base SHA: ${evidence.mergeBaseSha}`);
+  lines.push(`Base SHA (merge base not computed): ${evidence.mergeBaseSha}`);
   lines.push(`Comparison fingerprint: ${evidence.comparisonFingerprint}`);
   lines.push(`Files complete: ${String(evidence.filesComplete)}`);
   lines.push(`Discussion complete: ${String(evidence.discussionComplete)}`);
@@ -486,17 +599,14 @@ export function buildEvidenceText(evidence: PullEvidence): string {
       } else if (!run.annotationsComplete) {
         parts.push("annotations incomplete");
       }
-      if (run.log.status === "available") parts.push(`log excerpt:\n${run.log.excerpt}`);
-      else if (run.log.status === "unavailable" && run.conclusion !== "cancelled") {
-        parts.push(`log excerpt unavailable (${run.log.error ?? "unknown error"})`);
-      } else if (
-        run.log.status === "not_attempted" &&
-        run.status === "completed" &&
-        run.conclusion !== "cancelled" &&
-        run.conclusion !== "neutral" &&
-        run.conclusion !== "skipped"
-      ) {
-        parts.push("log excerpt not attempted (log budget exhausted or no job id)");
+      if (run.log.status === "available") {
+        parts.push(`log excerpt:\n${run.log.excerpt}`);
+      } else if (requiresLogEvidence(run)) {
+        if (run.log.status === "unavailable") {
+          parts.push(`log excerpt unavailable (${run.log.error ?? "unknown error"})`);
+        } else {
+          parts.push("log excerpt not attempted (log budget exhausted or no job id)");
+        }
       }
       parts.push(`details: ${run.detailsUrl ?? run.htmlUrl ?? "(none)"}`);
       lines.push(parts.join(" | "));
@@ -527,6 +637,7 @@ export interface ReviewRunInput {
   readonly cycleId?: string;
   readonly watchId?: string;
   readonly activationId?: string;
+  readonly permittedActions?: readonly string[];
   readonly executionEpoch?: string;
   readonly contextEpoch?: string;
   readonly contextRevision?: number;
@@ -542,6 +653,7 @@ export interface FrozenReviewResult {
   readonly complete: boolean;
   readonly blocking: boolean;
   readonly verdict: Verdict;
+  readonly evidenceIncomplete?: readonly string[];
   readonly followupRounds?: number;
 }
 
@@ -550,7 +662,8 @@ export type ReviewFailureReason =
   | "synthesis_invalid"
   | "satisfaction_check_failed"
   | "satisfaction_invalid"
-  | "review_not_satisfied";
+  | "review_not_satisfied"
+  | "review_error";
 
 export type ReviewRunResult =
   | {
@@ -616,7 +729,9 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
       repoFullName: parsedUrl.repoFullName,
       prNumber: parsedUrl.number,
       ...(error instanceof Error ? { errorName: error.name } : {}),
-      ...("code" in (error as object) ? { errorCode: String((error as { code?: unknown }).code) } : {}),
+      ...(typeof error === "object" && error !== null && "code" in error
+        ? { errorCode: String((error as { code?: unknown }).code) }
+        : {}),
     });
     emit({ kind: "review.failed" });
     throw error;
@@ -632,7 +747,7 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
   emit({
     kind: "review.evidence_fetched",
     title: evidence.title,
-    fileNames: evidence.files.map((file) => file.filename),
+    fileNames: evidence.files.slice(0, MAX_ACTIVITY_FILE_NAMES).map((file) => file.filename),
     files: evidence.files.length,
     filesComplete: evidence.filesComplete,
     discussionComplete: evidence.discussionComplete,
@@ -670,6 +785,7 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
     activationId: input.activationId,
   });
 
+  try {
   const system = `${reviewInstructions(input.skillBundle)}\n\nYou are an independent reviewer. Return only JSON matching the reviewer schema. Findings must be evidence-backed. ${investigationRule} If assessment is "incomplete", gaps MUST contain at least one non-empty string naming each missing check or unavailable evidence; if assessment is "complete", gaps must be empty. Every finding must include non-empty criticality, title, explanation, implications, minimalFix and evidence.`;
   const evidenceText = buildEvidenceText(evidence);
   const estimatedInputTokens = estimateTokens(`${system}\n${evidenceText}`);
@@ -699,6 +815,36 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
     });
   };
 
+  const providerCallFailure = (
+    stage: "reviewer" | "synthesis" | "satisfaction",
+    error: unknown,
+    extra: Record<string, unknown> = {},
+  ): ProviderResult => {
+    const message =
+      error instanceof Error
+        ? error.message
+        : typeof error === "string"
+          ? error
+          : String(error);
+    logger.error("review.provider_call_threw", {
+      stage,
+      ...extra,
+      ...(error instanceof Error ? { errorName: error.name } : {}),
+      errorMessage: message,
+    });
+    const kind =
+      error instanceof ProviderError
+        ? error.code === "invalid_provider_response"
+          ? ("incomplete" as const)
+          : ("unsupported" as const)
+        : ("transport_error" as const);
+    return {
+      kind,
+      message: message.length > 0 ? message : "provider error",
+      usage: emptyUsage(),
+    };
+  };
+
   const persistReport = (
     slot: number,
     round: number,
@@ -708,8 +854,40 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
   ): void => {
     if (round === 0) {
       store.addReviewerReport(cycleId, slot, status, reportJson, usageJson);
-    } else {
+      return;
+    }
+    try {
       store.replaceReviewerReport(cycleId, slot, status, reportJson, usageJson);
+    } catch (error) {
+      if (!(error instanceof StoreError) || error.code !== "store_not_found") throw error;
+      store.addReviewerReport(cycleId, slot, status, reportJson, usageJson);
+    }
+  };
+
+  const watchPermittedActions = (
+    watchId: string | undefined,
+    activationId: string | undefined,
+  ): readonly string[] | undefined => {
+    if (watchId === undefined) return activationId === undefined ? undefined : [];
+    const watch = store.getWatch(watchId);
+    if (watch === undefined || watch.state !== "active") return [];
+    if (activationId === undefined) return [];
+    const activation = store.getWatchActivation(activationId);
+    if (
+      activation === undefined ||
+      activation.watchId !== watchId ||
+      activation.state !== "active"
+    ) {
+      return [];
+    }
+    const parsed = parseStringArrayJson(watch.permittedActionsJson);
+    return parsed?.filter(isWatchAction) ?? [];
+  };
+
+  const settleReviewerSlots = async (tasks: readonly Promise<void>[]): Promise<void> => {
+    const results = await Promise.allSettled(tasks);
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
     }
   };
 
@@ -727,19 +905,30 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
       feedback,
       slots: targetSlots,
     });
+    const feedbackMetadata = textMetadata(feedback);
     logger.info("review.followup_requested", {
       round: roundNumber,
       slots: targetSlots,
       ...(reason === undefined ? {} : { reason }),
-      feedback,
+      feedbackChars: feedbackMetadata.chars,
+      feedbackHash: feedbackMetadata.hash,
     });
-    await Promise.all(
+    await settleReviewerSlots(
       targetSlots.map(async (slot) => {
-        await runReviewerSlot(slot, roundNumber, {
-          feedback,
-          request: targets.get(slot) ?? feedback,
-          previousReport: previousReportPayload(reportBySlot.get(slot)?.reportJson),
-        });
+        try {
+          await runReviewerSlot(slot, roundNumber, {
+            feedback,
+            request: targets.get(slot) ?? feedback,
+            previousReport: previousReportPayload(reportBySlot.get(slot)?.reportJson),
+          });
+        } catch (error) {
+          logger.warn("review.followup_failed", {
+            slot,
+            round: roundNumber,
+            errorMessage: error instanceof Error ? error.message : "unexpected error",
+          });
+          throw error;
+        }
       }),
     );
   };
@@ -777,18 +966,24 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
       jsonSchema: REVIEWER_JSON_SCHEMA,
     };
     const sessionId = `${cycleId}:reviewer:${slot}:round:${round}:${executionEpoch}:${contextEpoch}:${contextRevision}`;
-    const result = await completeGuarded(
-      input.provider,
-      request,
-      input.apiKey,
-      sessionId,
-      (phase) => emit({ kind: "review.reviewer_activity", slot, phase }),
-      {
-        onDelta: phaseDeltaHandler((phase) =>
-          emit({ kind: "review.reviewer_activity", slot, phase }),
-        ),
-      },
-    );
+    let result: ProviderResult;
+    try {
+      result = await completeGuarded(
+        input.provider,
+        request,
+        input.apiKey,
+        sessionId,
+        (phase) => emit({ kind: "review.reviewer_activity", slot, phase }),
+        {
+          onDelta: phaseDeltaHandler((phase) =>
+            emit({ kind: "review.reviewer_activity", slot, phase }),
+          ),
+          onCompactionUsage: (usage) => recordCall("compacted", usage, 1000 + (round + 1) * 100 + slot, slot),
+        },
+      );
+    } catch (error) {
+      result = providerCallFailure("reviewer", error, { slot, round });
+    }
     if (result.kind !== "final") {
       logger.warn("review.reviewer_failed", {
         slot,
@@ -830,28 +1025,9 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
       return;
     }
     emit({ kind: "review.reviewer_activity", slot, phase: "validating_report" });
+    let validated: ReviewReport;
     try {
-      const validated = validateReport(result.parsed);
-      persistReport(
-        slot,
-        round,
-        "accepted",
-        JSON.stringify(validated),
-        JSON.stringify(result.usage),
-      );
-      const blocking = validated.findings.some((finding) => finding.criticality === "critical");
-      emit({
-        kind: "review.reviewer_completed",
-        slot,
-        total: input.reviewerCount,
-        status: "accepted",
-        assessment: validated.assessment,
-        findings: validated.findings.length,
-        gaps: validated.gaps.length,
-        blocking,
-        usage: result.usage,
-        ...(round > 0 ? { round } : {}),
-      });
+      validated = validateReport(result.parsed);
     } catch (error) {
       const message = error instanceof Error ? error.message : "invalid report";
       logger.warn("review.report_invalid", { slot, round, errorMessage: message });
@@ -875,10 +1051,44 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
         errorKind: "report_invalid",
         ...(round > 0 ? { round } : {}),
       });
+      return;
     }
+    persistReport(
+      slot,
+      round,
+      "accepted",
+      JSON.stringify(validated),
+      JSON.stringify(result.usage),
+    );
+    const blocking = validated.findings.some((finding) => finding.criticality === "critical");
+    emit({
+      kind: "review.reviewer_completed",
+      slot,
+      total: input.reviewerCount,
+      status: "accepted",
+      assessment: validated.assessment,
+      findings: validated.findings.length,
+      gaps: validated.gaps.length,
+      blocking,
+      usage: result.usage,
+      ...(round > 0 ? { round } : {}),
+    });
   };
 
-  await Promise.all(expectedSlots.map(async (slot) => await runReviewerSlot(slot, 0)));
+  await settleReviewerSlots(
+    expectedSlots.map(async (slot) => {
+      try {
+        await runReviewerSlot(slot, 0);
+      } catch (error) {
+        logger.warn("review.reviewer_error", {
+          slot,
+          round: 0,
+          errorMessage: error instanceof Error ? error.message : "unexpected error",
+        });
+        throw error;
+      }
+    }),
+  );
 
   for (let round = 0; ; round += 1) {
     const reports = store.listReviewerReports(cycleId);
@@ -942,7 +1152,13 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
     const parsedReports = accepted.map((record) =>
       validateReport(JSON.parse(record.reportJson), { allowLegacy: true }),
     );
-    const derived = deriveVerdict(parsedReports);
+    const evidenceCompleteness = evaluateEvidenceCompleteness(evidence);
+    const permittedActions =
+      input.permittedActions ?? watchPermittedActions(input.watchId, input.activationId);
+    const derived = deriveVerdict(parsedReports, {
+      evidenceComplete: evidenceCompleteness.complete,
+      ...(permittedActions === undefined ? {} : { permittedActions }),
+    });
     const failReview = (reason: ReviewFailureReason, detail: Record<string, unknown>) => {
       const cycle = store.updateCycleResult(
         cycleId,
@@ -973,25 +1189,35 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
       reportCount: parsedReports.length,
       ...(round > 0 ? { round } : {}),
     });
-    const synthesis = await completeGuarded(
-      input.provider,
-      synthesisRequest,
-      input.apiKey,
-      synthesisSessionId,
-      (phase) => emit({ kind: "review.synthesis_activity", phase }),
-      {
-        onDelta: phaseDeltaHandler((phase) =>
-          emit({ kind: "review.synthesis_activity", phase }),
-        ),
-      },
-    );
+    let synthesis: ProviderResult;
+    try {
+      synthesis = await completeGuarded(
+        input.provider,
+        synthesisRequest,
+        input.apiKey,
+        synthesisSessionId,
+        (phase) => emit({ kind: "review.synthesis_activity", phase }),
+        {
+          onDelta: phaseDeltaHandler((phase) =>
+            emit({ kind: "review.synthesis_activity", phase }),
+          ),
+          onCompactionUsage: (usage) => recordCall("compacted", usage, 1000 + (round + 1) * 100),
+        },
+      );
+    } catch (error) {
+      synthesis = providerCallFailure("synthesis", error, { round });
+    }
     if (synthesis.kind !== "final") {
       logger.error("review.synthesis_failed", { round, outcome: synthesis.kind });
       emit({ kind: "review.failed" });
     }
     recordCall(synthesis.kind, synthesis.usage, round + 1);
     if (synthesis.kind !== "final") {
-      return failReview("synthesis_failed", { detail: synthesis.kind, round });
+      return failReview("synthesis_failed", {
+        detail: synthesis.kind,
+        message: synthesis.message,
+        round,
+      });
     }
     let synthesisDraft: SynthesisResult;
     try {
@@ -1018,18 +1244,26 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
     };
     emit({ kind: "review.satisfaction_started" });
     const satisfactionSessionId = `${cycleId}:satisfaction:round:${round}:${executionEpoch}:${contextEpoch}:${contextRevision}`;
-    const satisfactionResult = await completeGuarded(
-      input.provider,
-      satisfactionRequest,
-      input.apiKey,
-      satisfactionSessionId,
-    );
+    let satisfactionResult: ProviderResult;
+    try {
+      satisfactionResult = await completeGuarded(
+        input.provider,
+        satisfactionRequest,
+        input.apiKey,
+        satisfactionSessionId,
+        undefined,
+        { onCompactionUsage: (usage) => recordCall("compacted", usage, round + 1) },
+      );
+    } catch (error) {
+      satisfactionResult = providerCallFailure("satisfaction", error, { round });
+    }
     recordCall(satisfactionResult.kind, satisfactionResult.usage, round + 1);
     if (satisfactionResult.kind !== "final") {
       logger.error("review.satisfaction_failed", { round, outcome: satisfactionResult.kind });
       emit({ kind: "review.failed" });
       return failReview("satisfaction_check_failed", {
         detail: satisfactionResult.kind,
+        message: satisfactionResult.message,
         round,
       });
     }
@@ -1049,15 +1283,19 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
         feedback: `The draft delegates investigation instead of completing it (\"${delegated}\"). Reviewers must investigate using the pinned evidence and either state the concluded cause with a concrete fix or record an explicit gap.`,
         reviewerRequests: [],
       };
+      const delegatedMetadata = textMetadata(delegated);
       logger.warn("review.satisfaction_delegated_investigation", {
         round,
-        excerpt: delegated.slice(0, 200),
+        excerptChars: delegatedMetadata.chars,
+        excerptHash: delegatedMetadata.hash,
       });
     }
+    const checkedFeedbackMetadata = textMetadata(decision.feedback);
     logger.info("review.satisfaction_checked", {
       round,
       satisfied: decision.satisfied,
-      feedback: decision.feedback,
+      feedbackChars: checkedFeedbackMetadata.chars,
+      feedbackHash: checkedFeedbackMetadata.hash,
       requestedSlots: decision.reviewerRequests.map((request) => request.slot),
     });
     emit({ kind: "review.satisfaction_checked", satisfied: decision.satisfied });
@@ -1075,6 +1313,9 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
         complete: derived.complete,
         blocking: effectiveBlocking,
         verdict: effectiveVerdict,
+        ...(evidenceCompleteness.reasons.length === 0
+          ? {}
+          : { evidenceIncomplete: evidenceCompleteness.reasons }),
         ...(round > 0 ? { followupRounds: round } : {}),
       };
       const cycle = store.updateCycleResult(
@@ -1087,6 +1328,9 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
         verdict: effectiveVerdict,
         complete: derived.complete,
         blocking: effectiveBlocking,
+        ...(evidenceCompleteness.reasons.length === 0
+          ? {}
+          : { evidenceIncomplete: evidenceCompleteness.reasons }),
         inlineComments: result.inlineComments.length,
         followupRounds: round,
         elapsedMs: Date.now() - startedAt,
@@ -1095,15 +1339,17 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
       return { status: "frozen", cycle, reports, result };
     }
     if (round >= MAX_REVIEW_FOLLOWUPS) {
+      const notSatisfiedFeedbackMetadata = textMetadata(decision.feedback);
       logger.warn("review.not_satisfied", {
         round,
-        feedback: decision.feedback,
+        feedbackChars: notSatisfiedFeedbackMetadata.chars,
+        feedbackHash: notSatisfiedFeedbackMetadata.hash,
         maxFollowups: MAX_REVIEW_FOLLOWUPS,
       });
       emit({ kind: "review.failed" });
       return failReview("review_not_satisfied", {
         feedback: decision.feedback,
-        rounds: round + 1,
+        rounds: round,
       });
     }
     const feedback = decision.feedback.length > 0 ? decision.feedback : "Coordinator requested a more complete review.";
@@ -1117,5 +1363,31 @@ export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunRe
     const reportBySlot = new Map(reports.map((record) => [record.slot, record]));
     await requestReviewerFollowups(round + 1, feedback, targets, reportBySlot);
   }
-
+  } catch (error) {
+    logger.error("review.unexpected_error", {
+      errorMessage: error instanceof Error ? error.message : "unexpected error",
+    });
+    emit({ kind: "review.failed" });
+    let cycle: CycleRecord;
+    try {
+      cycle = store.updateCycleResult(
+        cycleId,
+        "failed",
+        null,
+        JSON.stringify({
+          error: "review_error",
+          detail: error instanceof Error ? error.message : "unexpected error",
+        }),
+      );
+    } catch {
+      throw error;
+    }
+    let reports: readonly ReviewerReportRecord[] = [];
+    try {
+      reports = store.listReviewerReports(cycleId);
+    } catch {
+      // Return whatever was already read; the cycle failure state is persisted.
+    }
+    return { status: "failed", cycle, reports, reason: "review_error" };
+  }
 }

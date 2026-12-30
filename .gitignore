@@ -224,3 +224,9 @@ __marimo__/
 
 # Dependencies
 node_modules/
+
+# Local application state
+workflow.sqlite
+workflow.sqlite-*
+*.sqlite
+*.sqlite-*

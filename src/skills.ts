@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
 export class SkillBundleError extends Error {
@@ -45,14 +45,25 @@ export async function loadSkillBundle(root: string): Promise<SkillBundle> {
   const missing: string[] = [];
   const resources: Record<string, string> = {};
   const loadedPaths: string[] = [];
+  let realRoot: string | undefined;
+  try {
+    realRoot = await realpath(resolvedRoot);
+  } catch {
+    realRoot = undefined;
+  }
   for (const relativePath of REQUIRED_SKILL_FILES) {
     const candidate = resolve(join(resolvedRoot, relativePath));
-    if (!isInside(resolvedRoot, candidate)) {
+    if (realRoot === undefined || !isInside(resolvedRoot, candidate)) {
       missing.push(relativePath);
       continue;
     }
     try {
-      const text = await readFile(candidate, "utf8");
+      const realCandidate = await realpath(candidate);
+      if (!isInside(realRoot, realCandidate)) {
+        missing.push(relativePath);
+        continue;
+      }
+      const text = await readFile(realCandidate, "utf8");
       if (text.trim().length === 0) {
         missing.push(relativePath);
         continue;
@@ -80,20 +91,15 @@ export function coordinatorInstructions(bundle: SkillBundle): string {
   return text;
 }
 
+const EXCLUDED_REVIEW_INSTRUCTIONS = new Set([
+  "skills/review/SKILL.md",
+  "skills/coordinator/SKILL.md",
+]);
+
 export function reviewInstructions(bundle: SkillBundle): string {
-  const extras = [
-    "skills/review/references/inline-drafts.md",
-    "skills/review/references/review-risk-checks.md",
-    "skills/review/references/runtime-protocol-review-lenses.md",
-    "skills/review/references/scala-review-lenses.md",
-    "skills/overlays/runtime-config/SKILL.md",
-    "skills/overlays/skills-audit/SKILL.md",
-    "skills/shared/final-diff-readiness-contract.md",
-    "skills/shared/pylance-session-contract.md",
-    "skills/shared/runtime-config-pass.md",
-    "skills/shared/scala-fp-defaults.md",
-    "skills/shared/skill-context-budget-contract.md",
-  ]
+  const extras = REQUIRED_SKILL_FILES.filter(
+    (path) => !EXCLUDED_REVIEW_INSTRUCTIONS.has(path),
+  )
     .map((path) => bundle.resources[path])
     .filter((text): text is string => text !== undefined)
     .join("\n\n---\n\n");

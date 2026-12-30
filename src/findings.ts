@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
 
+const formatControlPattern =
+  /[\u00ad\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/g;
+
+export function sanitizeDisplayText(value: string): string {
+  return value.replace(/\u0085/g, " ").replace(formatControlPattern, "");
+}
+
 export type Criticality = "critical" | "important" | "medium" | "minor" | "nitpick";
 
 export const CRITICALITY_VALUES: readonly Criticality[] = [
@@ -34,7 +41,9 @@ const legacyCriticalityMap: Readonly<Record<string, string>> = {
 
 export function legacyCriticality(value: unknown): unknown {
   if (typeof value !== "string") return value;
-  return legacyCriticalityMap[value] ?? value;
+  if (!Object.hasOwn(legacyCriticalityMap, value)) return value;
+  const mapped = legacyCriticalityMap[value];
+  return mapped ?? value;
 }
 
 export function criticalityLabel(criticality: Criticality): string {
@@ -69,21 +78,38 @@ export type ProposedInlineComment = ProposedPrComment & {
   readonly side: "RIGHT" | "LEFT";
 };
 
+function sanitizePostedTitle(value: string): string {
+  return sanitizeDisplayText(value)
+    .replace(/[\r\n\u2028\u2029]+/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, "")
+    .trim();
+}
+
+function sanitizePostedBody(value: string): string {
+  return sanitizeDisplayText(value)
+    .replace(/[\u2028\u2029]/g, " ")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "")
+    .split("\n")
+    .map((line) => (line.trim() === "---" ? `\\${line}` : line))
+    .join("\n");
+}
+
 export function renderCommentBody(comment: ProposedPrComment): string {
   return [
-    `**${criticalityLabel(comment.criticality)} — ${comment.title}**`,
+    `**${criticalityLabel(comment.criticality)} — ${sanitizePostedTitle(comment.title)}**`,
     "",
     "**Explanation:**",
     "",
-    comment.explanation,
+    sanitizePostedBody(comment.explanation),
     "",
     "**If unresolved:**",
     "",
-    comment.implications,
+    sanitizePostedBody(comment.implications),
     "",
     "**Minimal proposed fix:**",
     "",
-    comment.minimalFix,
+    sanitizePostedBody(comment.minimalFix),
   ].join("\n");
 }
 
@@ -103,7 +129,22 @@ export function inlineCommentLink(input: {
   return `https://github.com/${input.repoFullName}/pull/${input.prNumber}/files#diff-${pathHash}${sideMarker}${input.line}`;
 }
 
+function sanitizeInlineMarkdownText(text: string): string {
+  return sanitizeDisplayText(text)
+    .replace(/[\r\n\f\v\u2028\u2029]+/g, " ")
+    .replace(/\t/g, " ")
+    .replace(/[\u0000-\u0008\u000e-\u001f\u007f-\u009f]/g, "");
+}
+
 export function markdownLink(label: string, url: string): string {
-  const escaped = label.replace(/\\/g, "\\\\").replace(/\[/g, "\\[").replace(/\]/g, "\\]");
-  return `[${escaped}](${url})`;
+  return `[${escapeMarkdown(label)}](${url})`;
+}
+
+export function escapeMarkdown(text: string): string {
+  const sanitized = sanitizeInlineMarkdownText(text);
+  if (sanitized.trim() === "---") return `\\${sanitized}`;
+  return sanitized
+    .replace(/\\/g, "\\\\")
+    .replace(/\[/g, "\\[")
+    .replace(/\]/g, "\\]");
 }

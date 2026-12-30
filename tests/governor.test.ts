@@ -65,3 +65,33 @@ test("conditional requests reuse validators only from complete observations", ()
   assert.equal(interpretConditionalStatus(304, complete), "unchanged_allowed");
   assert.equal(interpretConditionalStatus(200, complete), "ok");
 });
+
+
+test("governor expires quota-exhausted state once the reset window passes", () => {
+  let clock = 1000;
+  const governor = new GitHubRequestGovernor({ now: () => clock, writeReserve: 0 });
+  const request = {
+    credential: "github",
+    resource: "core",
+    endpoint: "/repos",
+    priority: "write" as const,
+  };
+  governor.observeHeaders(request, {
+    "x-ratelimit-remaining": "0",
+    "x-ratelimit-reset": "2",
+  });
+  assert.throws(
+    () => governor.beforeRequest(request),
+    (error: unknown) => {
+      assert.ok(error instanceof GovernorBlockedError);
+      assert.equal(error.reason, "quota_exhausted");
+      assert.equal(error.retryAt, 2000);
+      return true;
+    },
+  );
+  clock = 2001;
+  assert.doesNotThrow(() => governor.beforeRequest(request));
+  const state = governor.state("github").resources[0];
+  assert.equal(state?.remaining, null);
+  assert.equal(state?.resetAt, null);
+});

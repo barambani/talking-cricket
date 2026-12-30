@@ -1,8 +1,8 @@
 {
   "skills": {
     "typescript-advanced-types": {
-      "commit": "ec7a90c03fcb6a453bf79e14de611b23d04c1c53",
-      "computedHash": "4ec5abb7c8d48abd6dfea0c4acd9816b5e114ac4c8da9be0fdac68bed92e9abf",
+      "commit": "6bd882757248cbe78282d8625b61fec169bf3045",
+      "computedHash": "b5d0037172e60e7a98f18d6689e0059f247e46fc8e3f75333f5dee1042eb6b81",
       "installMode": "copy",
       "skillPath": "plugins/javascript-typescript/skills/typescript-advanced-types/SKILL.md",
       "source": "wshobson/agents",

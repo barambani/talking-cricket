@@ -1,7 +1,9 @@
 import { createInterface } from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { ConfigError, DEFAULT_CONFIG_PATH, loadConfig } from "./config.ts";
-import { App, AppError, type AppOptions } from "./coordinator.ts";
+import { App, AppError, HARNESS_VERSION, type AppOptions } from "./coordinator.ts";
+import { parsePrUrl } from "./github.ts";
+import { sanitizeDisplayText } from "./findings.ts";
 import { parseLogLevel, type LogLevel } from "./log.ts";
 import { runTui } from "./tui.ts";
 
@@ -13,25 +15,37 @@ export interface CliIO {
   question(prompt: string): Promise<string>;
 }
 
-function defaultIO(): CliIO {
+export function createCliIO(
+  inputStream: NodeJS.ReadStream,
+  outputStream: NodeJS.WriteStream,
+  errorStream: NodeJS.WriteStream = process.stderr,
+): CliIO {
   return {
-    input,
-    output,
+    input: inputStream,
+    output: outputStream,
     write(text: string) {
-      output.write(text);
+      outputStream.write(text);
     },
     writeError(text: string) {
-      process.stderr.write(text);
+      errorStream.write(text);
     },
     async question(prompt: string): Promise<string> {
-      const rl = createInterface({ input, output });
+      if (inputStream.readableEnded) return "";
+      const rl = createInterface({ input: inputStream, output: outputStream });
+      const closed = new Promise<string>((resolve) => {
+        rl.once("close", () => resolve(""));
+      });
       try {
-        return await rl.question(prompt);
+        return await Promise.race([rl.question(prompt).catch(() => ""), closed]);
       } finally {
         rl.close();
       }
     },
   };
+}
+
+function defaultIO(): CliIO {
+  return createCliIO(input, output);
 }
 
 export interface CliOptions {
@@ -46,6 +60,8 @@ Usage:
   node src/main.ts review <url> [--config <path>] [--dry-run]
   node src/main.ts status [--config <path>] [--dry-run]
   node src/main.ts reload-config [--config <path>] [--dry-run]
+  node src/main.ts credential-rebind [--config <path>] [--dry-run]
+  node src/main.ts reconcile-writes [--config <path>] [--dry-run]
   node src/main.ts watch-list [--config <path>] [--dry-run]
   node src/main.ts watch-stop <watch-id> [--config <path>] [--dry-run]
   node src/main.ts watch-reconfirm <watch-id> [new_baseline|catch_up] [--config <path>] [--dry-run]
@@ -58,7 +74,7 @@ Flags:
   --config <path>   Local operator config path (default ${DEFAULT_CONFIG_PATH})
   --dry-run         Record intended GitHub writes as no-ops; fixed for this process lifetime
   --log-level       debug, info, warn or error (default env TALKING_CRICKET_LOG_LEVEL or info)
-  --help            Show this help and exit
+  --help, -h        Show this help and exit
   --version         Print version and exit
 
 Logs are structured JSON lines written to talking-cricket.log beside workflow.sqlite
@@ -99,13 +115,21 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
     }
     if (arg === "--config") {
       const value = argv[index + 1];
-      if (value === undefined) throw new ConfigError([]);
+      if (
+        value === undefined ||
+        value.trim().length === 0 ||
+        value.startsWith("-")
+      ) {
+        throw new ConfigError([]);
+      }
       configPath = value;
       index += 1;
       continue;
     }
     if (arg.startsWith("--config=")) {
-      configPath = arg.slice("--config=".length);
+      const value = arg.slice("--config=".length);
+      if (value.trim().length === 0 || value.startsWith("-")) throw new ConfigError([]);
+      configPath = value;
       continue;
     }
     if (arg === "--log-level") {
@@ -128,12 +152,20 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
       logLevel = parseLogLevel(value);
       continue;
     }
+    if (arg.startsWith("-")) throw new ConfigError([]);
     rest.push(arg);
   }
   const command = rest[0] ?? "tui";
+  let positionals = rest.slice(1);
+  if (
+    (command === "watch-stop" || command === "watch-reconfirm") &&
+    positionals[0] !== undefined
+  ) {
+    positionals = [positionals[0].trim(), ...positionals.slice(1)];
+  }
   return {
     command,
-    positionals: rest.slice(1),
+    positionals,
     ...(configPath === undefined ? {} : { configPath }),
     dryRun,
     ...(logLevel === undefined ? {} : { logLevel }),
@@ -143,8 +175,71 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
 }
 
 function isAffirmative(text: string): boolean {
-  const normalized = text.trim().toLowerCase();
-  return normalized === "y" || normalized === "yes" || normalized.startsWith("yes ") || normalized.startsWith("y ");
+  const normalized = text.trim().toLowerCase().replace(/[.!]+$/g, "");
+  return normalized === "y" || normalized === "yes";
+}
+
+const commandMaxPositionals = new Map<string, number>([
+  ["tui", 0],
+  ["review", 1],
+  ["status", 0],
+  ["reload-config", 0],
+  ["credential-rebind", 0],
+  ["reconcile-writes", 0],
+  ["watch-list", 0],
+  ["watch-stop", 1],
+  ["watch-reconfirm", 2],
+  ["poll-once", 0],
+  ["probe", 0],
+  ["validate-config", 0],
+]);
+
+function sanitizeTerminalText(value: string): string {
+  return sanitizeDisplayText(value)
+    .replace(/[\t\f\v\r\n\u2028\u2029]/g, " ")
+    .replace(/[\u0000-\u0008\u000e-\u001f\u007f-\u009f]/g, "");
+}
+
+function unknownCommandMessage(command: string): string {
+  return `unknown command ${JSON.stringify(sanitizeTerminalText(command))}; use --help`;
+}
+
+function validateCommandArgs(parsed: ParsedArgs): string | undefined {
+  if (!commandMaxPositionals.has(parsed.command)) {
+    return unknownCommandMessage(parsed.command);
+  }
+  const maxPositionals = commandMaxPositionals.get(parsed.command) ?? 0;
+  if (parsed.positionals.length > maxPositionals) {
+    return `unexpected extra arguments for ${parsed.command}`;
+  }
+  if (parsed.command === "watch-reconfirm") {
+    const watchId = parsed.positionals[0];
+    if (watchId === undefined || watchId.trim().length === 0) {
+      return "watch-reconfirm requires a watch id";
+    }
+    const frontier = parsed.positionals[1];
+    if (frontier !== undefined && frontier !== "new_baseline" && frontier !== "catch_up") {
+      return "watch-reconfirm frontier must be new_baseline or catch_up";
+    }
+  }
+  if (parsed.command === "watch-stop") {
+    const watchId = parsed.positionals[0];
+    if (watchId === undefined || watchId.trim().length === 0) {
+      return "watch-stop requires a watch id";
+    }
+  }
+  if (parsed.command === "review") {
+    const url = parsed.positionals[0];
+    if (url === undefined || url.trim().length === 0) {
+      return "review requires a PR URL";
+    }
+    try {
+      parsePrUrl(url);
+    } catch {
+      return "review requires a valid PR URL";
+    }
+  }
+  return undefined;
 }
 
 export async function runCli(argv: readonly string[], options: CliOptions = {}): Promise<number> {
@@ -161,8 +256,13 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
     return 0;
   }
   if (parsed.version) {
-    io.write("0.1.0\n");
+    io.write(`${HARNESS_VERSION}\n`);
     return 0;
+  }
+  const argError = validateCommandArgs(parsed);
+  if (argError !== undefined) {
+    io.writeError(`${argError}\n`);
+    return 2;
   }
   if (parsed.command === "validate-config") {
     try {
@@ -197,6 +297,7 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
     app = await createApp({
       ...(parsed.configPath === undefined ? {} : { configPath: parsed.configPath }),
       dryRun: parsed.dryRun,
+      ...(parsed.command === "poll-once" ? { preserveActiveWatches: true } : {}),
       ...(parsed.logLevel === undefined ? {} : { logLevel: parsed.logLevel }),
     });
   } catch (error) {
@@ -218,15 +319,11 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
           io.writeError("tui requires input and output streams\n");
           return 2;
         }
-        await runTui(app, { input: io.input, output: io.output });
-        return 0;
+        const exitCode = await runTui(app, { input: io.input, output: io.output });
+        return exitCode;
       }
       case "review": {
-        const url = parsed.positionals[0];
-        if (url === undefined) {
-          io.writeError("review requires a PR URL\n");
-          return 2;
-        }
+        const url = parsed.positionals[0]!;
         const result = await app.review(url);
         if (result.status !== "frozen") {
           io.write(`${JSON.stringify({ status: result.status, reason: result.reason })}\n`);
@@ -262,34 +359,36 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
       case "status":
         io.write(`${JSON.stringify(app.status(), null, 2)}\n`);
         return 0;
-      case "reload-config":
-        io.write(`${JSON.stringify(await app.reloadConfig(), null, 2)}\n`);
+      case "reload-config": {
+        const result = await app.reloadConfig();
+        io.write(`${JSON.stringify(result, null, 2)}\n`);
+        return result.status === "ok" ? 0 : 2;
+      }
+      case "credential-rebind":
+        io.write(`${JSON.stringify(await app.rebindCredential(), null, 2)}\n`);
+        return 0;
+      case "reconcile-writes":
+        io.write(`${JSON.stringify({ reconciled: await app.reconcileWrites() }, null, 2)}\n`);
         return 0;
       case "watch-list":
         io.write(`${JSON.stringify(await app.listWatches(), null, 2)}\n`);
         return 0;
       case "watch-stop": {
-        const watchId = parsed.positionals[0];
-        if (watchId === undefined) {
-          io.writeError("watch-stop requires a watch id\n");
-          return 2;
-        }
+        const watchId = parsed.positionals[0]!;
         io.write(`${JSON.stringify(await app.stopWatch(watchId), null, 2)}\n`);
         return 0;
       }
       case "watch-reconfirm": {
-        const watchId = parsed.positionals[0];
-        if (watchId === undefined) {
-          io.writeError("watch-reconfirm requires a watch id\n");
-          return 2;
-        }
-        const frontier = parsed.positionals[1] === "catch_up" ? "catch_up" : "new_baseline";
+        const watchId = parsed.positionals[0]!;
+        const selected = parsed.positionals[1];
+        const frontier = selected === "catch_up" ? "catch_up" : "new_baseline";
         io.write(`${JSON.stringify(await app.reconfirmWatch(watchId, frontier), null, 2)}\n`);
         return 0;
       }
       case "poll-once": {
-        io.write(`${JSON.stringify(await app.pollOnce(), null, 2)}\n`);
-        return 0;
+        const result = await app.pollOnce();
+        io.write(`${JSON.stringify(result, null, 2)}\n`);
+        return result.errors.length > 0 ? 4 : 0;
       }
       case "probe": {
         const result = await app.probeProfile();
@@ -297,7 +396,7 @@ export async function runCli(argv: readonly string[], options: CliOptions = {}):
         return result.outcome === "passed" ? 0 : 4;
       }
       default:
-        io.writeError(`unknown command ${parsed.command}; use --help\n`);
+        io.writeError(`${unknownCommandMessage(parsed.command)}\n`);
         return 2;
     }
   } catch (error) {

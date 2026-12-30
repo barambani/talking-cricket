@@ -38,6 +38,8 @@ export type ActivityEvent =
       readonly prNumber: number;
       readonly profile: ModelProfile;
       readonly reviewerCount: number;
+      readonly watchId?: string;
+      readonly activationId?: string;
     }
   | {
       readonly kind: "review.evidence_fetched";

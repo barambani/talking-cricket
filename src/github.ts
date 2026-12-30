@@ -5,6 +5,7 @@ import {
   GitHubRequestGovernor,
   GovernorBlockedError,
   conditionalRequestAllowed,
+  interpretConditionalStatus,
   type ConditionalObservation,
   type RequestPriority,
 } from "./governor.ts";
@@ -170,6 +171,7 @@ export interface PullEvidence {
   readonly userLogin: string;
   readonly baseSha: string;
   readonly headSha: string;
+  /** Legacy field name: populated with the PR base SHA; an actual merge base is not computed. */
   readonly mergeBaseSha: string;
   readonly headRepoFullName: string;
   readonly baseRepoFullName: string;
@@ -205,13 +207,6 @@ export interface MarkerMatch {
   readonly body: string;
 }
 
-export interface UpsertObservation {
-  readonly value: unknown;
-  readonly complete: boolean;
-  readonly etag?: string;
-  readonly coverageBoundary: string;
-}
-
 export interface StreamValidator {
   readonly complete: boolean;
   readonly etag?: string;
@@ -245,6 +240,11 @@ export interface OpenPullsResult {
   readonly validator: StreamValidator;
 }
 
+export interface UserTeamsResult {
+  readonly teams: readonly string[];
+  readonly complete: boolean;
+}
+
 function isFatalGitHubError(error: unknown): boolean {
   return (
     error instanceof GitHubError &&
@@ -254,25 +254,151 @@ function isFatalGitHubError(error: unknown): boolean {
   );
 }
 
-async function readResponseTail(response: Response, maxChars: number): Promise<string> {
+const ERROR_BODY_MAX_BYTES = 4096;
+const ERROR_BODY_TIMEOUT_MS = 100;
+export const GITHUB_REQUEST_TIMEOUT_MS = 30_000;
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === "AbortError";
+}
+
+export async function readResponseTextWithSignal(
+  response: Response,
+  signal: AbortSignal,
+  maxBytes = 10_000_000,
+): Promise<string> {
+  const body = response.body;
+  if (body === null) return "";
+  const reader = body.getReader();
+  const onAbort = (): void => {
+    void reader.cancel().catch(() => undefined);
+  };
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytes = 0;
+  let completed = false;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (signal.aborted) throw new Error("aborted");
+      if (chunk.done) break;
+      if (chunk.value !== undefined) {
+        bytes += chunk.value.byteLength;
+        if (bytes > maxBytes) throw new Error("response body too large");
+        text += decoder.decode(chunk.value, { stream: true });
+      }
+    }
+    text += decoder.decode();
+    completed = true;
+    return text;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    if (!completed) await reader.cancel().catch(() => undefined);
+    try {
+      reader.releaseLock();
+    } catch {
+      // The reader may already be released after cancellation.
+    }
+  }
+}
+
+async function readErrorBodyBriefly(response: Response): Promise<string> {
+  const body = response.body;
+  if (body === null) return "";
+  const reader = body.getReader();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<"timeout">((resolve) => {
+    timer = setTimeout(() => resolve("timeout"), ERROR_BODY_TIMEOUT_MS);
+  });
+  const decoder = new TextDecoder();
+  let text = "";
+  let bytesRead = 0;
+  let timedOut = false;
+  try {
+    for (;;) {
+      const chunk = await Promise.race([reader.read(), timeout]);
+      if (chunk === "timeout") {
+        timedOut = true;
+        break;
+      }
+      if (chunk.done) break;
+      const value = chunk.value;
+      if (value.byteLength === 0) continue;
+      const remaining = ERROR_BODY_MAX_BYTES - bytesRead;
+      if (remaining <= 0) break;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      bytesRead += slice.byteLength;
+      text += decoder.decode(slice, { stream: true });
+      if (bytesRead >= ERROR_BODY_MAX_BYTES) break;
+    }
+    if (!timedOut) text += decoder.decode();
+    return text;
+  } catch {
+    return text;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    try {
+      await reader.cancel();
+    } catch {
+      // Stream cancellation is best-effort after an HTTP error response.
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // The reader may already be released after cancellation.
+    }
+  }
+}
+
+async function readResponseTail(response: Response, maxChars: number, signal: AbortSignal): Promise<string> {
   const reader = response.body?.getReader();
-  if (reader === undefined) return (await response.text()).slice(-maxChars);
+  if (reader === undefined) return (await readResponseTextWithSignal(response, signal)).slice(-maxChars);
+  const onAbort = (): void => {
+    void reader.cancel().catch(() => undefined);
+  };
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
   const decoder = new TextDecoder();
   let tail = "";
+  let bytes = 0;
+  let completed = false;
   try {
     for (;;) {
       const { value, done } = await reader.read();
+      if (signal.aborted) throw new Error("aborted");
       if (done) break;
       if (value !== undefined) {
+        bytes += value.byteLength;
+        if (bytes > 5_000_000) throw new Error("response body too large");
         tail += decoder.decode(value, { stream: true });
         if (tail.length > maxChars * 2) tail = tail.slice(-maxChars);
       }
     }
     tail += decoder.decode();
+    completed = true;
     return tail.slice(-maxChars);
   } finally {
-    reader.releaseLock();
+    signal.removeEventListener("abort", onAbort);
+    if (!completed) await reader.cancel().catch(() => undefined);
+    try {
+      reader.releaseLock();
+    } catch {
+      // The reader may already be released after cancellation.
+    }
   }
+}
+
+function writeResponseId(data: Record<string, unknown>, operation: string): string {
+  const id = data.id;
+  if (typeof id === "string") {
+    const trimmed = id.trim();
+    if (trimmed.length > 0) return trimmed;
+  } else if (typeof id === "number" && Number.isFinite(id)) {
+    return String(id);
+  }
+  throw new GitHubError("network_unknown", `${operation} response did not include an id`);
 }
 
 export class GitHubClient {
@@ -282,6 +408,7 @@ export class GitHubClient {
   private readonly fetchImpl: FetchLike;
   private readonly governor: GitHubRequestGovernor;
   private readonly logger: Logger;
+  private readonly timeoutMs: number;
 
   constructor(options: {
     readonly token: string;
@@ -289,6 +416,7 @@ export class GitHubClient {
     readonly governor?: GitHubRequestGovernor;
     readonly baseUrl?: string;
     readonly logger?: Logger;
+    readonly timeoutMs?: number;
   }) {
     this.token = options.token;
     this.fetchImpl = options.fetchImpl ?? fetch;
@@ -296,6 +424,7 @@ export class GitHubClient {
     this.baseUrl = options.baseUrl ?? "https://api.github.com";
     this.graphqlUrl = options.baseUrl === undefined ? "https://api.github.com/graphql" : `${options.baseUrl}/graphql`;
     this.logger = (options.logger ?? NOOP_LOGGER).child({ scope: "github" });
+    this.timeoutMs = options.timeoutMs ?? GITHUB_REQUEST_TIMEOUT_MS;
   }
 
   private resourceFor(path: string): string {
@@ -353,106 +482,155 @@ export class GitHubClient {
     const execute = async (): Promise<{ readonly status: number; readonly headers: Headers; readonly data: unknown; readonly notModified: boolean }> => {
       const startedAt = Date.now();
       const logPath = path.split("?")[0] ?? path;
-      let response: Response;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
       try {
-        response = await this.fetchImpl(url, {
-          method,
-          headers: {
-            Authorization: `Bearer ${this.token}`,
-            Accept: "application/vnd.github+json",
-            "Content-Type": "application/json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "talking-cricket",
-            ...conditionalHeaders,
-          },
-          ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
-        });
-      } catch {
-        this.logger.warn("github.request_failed", {
-          method,
-          path: logPath,
-          errorCode: "network_unknown",
-          durationMs: Date.now() - startedAt,
-        });
-        throw new GitHubError("network_unknown", "GitHub request failed before a response");
-      }
-      this.logger.debug("github.request", {
-        method,
-        path: logPath,
-        status: response.status,
-        durationMs: Date.now() - startedAt,
-      });
-      this.governor.observeHeaders(governorRequest, response.headers);
-      if (response.status === 304) {
-        return { status: 304, headers: response.headers, data: null, notModified: true };
-      }
-      if (!response.ok) {
-        this.logger.warn("github.request_failed", {
+        let response: Response;
+        try {
+          response = await this.fetchImpl(url, {
+            method,
+            headers: {
+              Authorization: `Bearer ${this.token}`,
+              Accept: "application/vnd.github+json",
+              "Content-Type": "application/json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "talking-cricket",
+              ...conditionalHeaders,
+            },
+            ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+            signal: controller.signal,
+          });
+        } catch (error) {
+          this.logger.warn("github.request_failed", {
+            method,
+            path: logPath,
+            errorCode: "network_unknown",
+            durationMs: Date.now() - startedAt,
+          });
+          throw new GitHubError(
+            "network_unknown",
+            controller.signal.aborted || isAbortError(error)
+              ? "GitHub request timed out"
+              : "GitHub request failed before a response",
+          );
+        }
+        this.logger.debug("github.request", {
           method,
           path: logPath,
           status: response.status,
           durationMs: Date.now() - startedAt,
         });
-        const retryAfterText = response.headers.get("retry-after");
-        const retryAfter =
-          retryAfterText !== null && Number.isFinite(Number(retryAfterText))
-            ? Number(retryAfterText)
-            : undefined;
-        const remainingText = response.headers.get("x-ratelimit-remaining");
-        const isRate =
-          response.status === 429 ||
-          (response.status === 403 &&
-            (retryAfter !== undefined || remainingText === "0" || response.headers.has("x-ratelimit-reset")));
-        if (isRate) {
-          this.governor.observeRateLimit("github", resource, retryAfter ?? 60, "rate_limited");
-          throw new GitHubError("rate_limited", `GitHub rate limit ${response.status}`, {
+        this.governor.observeHeaders(governorRequest, response.headers);
+        if (response.status === 304) {
+          if (interpretConditionalStatus(304, options.conditional) !== "unchanged_allowed") {
+            await response.body?.cancel().catch(() => undefined);
+            throw new GitHubError("network_unknown", "GitHub returned 304 without cached prior data");
+          }
+          return { status: 304, headers: response.headers, data: null, notModified: true };
+        }
+        if (!response.ok) {
+          this.logger.warn("github.request_failed", {
+            method,
+            path: logPath,
             status: response.status,
-            ...(retryAfter === undefined ? {} : { retryAfterSeconds: retryAfter }),
+            durationMs: Date.now() - startedAt,
+          });
+          const retryAfterText = response.headers.get("retry-after");
+          let retryAfter: number | undefined;
+          if (retryAfterText !== null && retryAfterText.trim() !== "") {
+            const trimmed = retryAfterText.trim();
+            const seconds = Number(trimmed);
+            if (Number.isFinite(seconds) && seconds >= 0) {
+              retryAfter = Math.min(86_400, seconds);
+            } else {
+              const dateMs = Date.parse(trimmed);
+              if (Number.isFinite(dateMs)) {
+                retryAfter = Math.min(86_400, Math.max(0, Math.ceil((dateMs - Date.now()) / 1000)));
+              }
+            }
+          }
+          const remainingText = response.headers.get("x-ratelimit-remaining");
+          let rateLimitBody = false;
+          if (
+            response.status === 403 &&
+            retryAfter === undefined &&
+            remainingText !== "0"
+          ) {
+            const bodyText = await readErrorBodyBriefly(response);
+            rateLimitBody = /rate limit|secondary rate|abuse detection/i.test(bodyText);
+          } else {
+            await response.body?.cancel().catch(() => undefined);
+          }
+          const isRate =
+            response.status === 429 ||
+            (response.status === 403 &&
+              (retryAfter !== undefined || remainingText === "0" || rateLimitBody));
+          if (isRate) {
+            this.governor.observeRateLimit("github", resource, retryAfter ?? 60, "rate_limited");
+            throw new GitHubError("rate_limited", `GitHub rate limit ${response.status}`, {
+              status: response.status,
+              ...(retryAfter === undefined ? {} : { retryAfterSeconds: retryAfter }),
+            });
+          }
+          if (response.status === 401) {
+            throw new GitHubError("unauthenticated", "GitHub credential rejected", { status: 401 });
+          }
+          if (response.status === 403) {
+            throw new GitHubError("permission_denied", "GitHub permission denied", { status: 403 });
+          }
+          if (response.status === 404) {
+            throw new GitHubError("not_found", "GitHub resource not found or inaccessible", { status: 404 });
+          }
+          if (response.status === 422) {
+            throw new GitHubError("validation_failed", "GitHub validation failed", { status: 422 });
+          }
+          throw new GitHubError("network_unknown", `GitHub HTTP ${response.status}`, {
+            status: response.status,
           });
         }
-        if (response.status === 401) {
-          throw new GitHubError("unauthenticated", "GitHub credential rejected", { status: 401 });
+        if (response.status === 204) {
+          return { status: 204, headers: response.headers, data: null, notModified: false };
         }
-        if (response.status === 403) {
-          throw new GitHubError("permission_denied", "GitHub permission denied", { status: 403 });
+        if (options.rawText === true) {
+          const data =
+            options.rawTextLimit === undefined
+              ? await readResponseTextWithSignal(response, controller.signal)
+              : await readResponseTail(response, options.rawTextLimit, controller.signal);
+          return { status: response.status, headers: response.headers, data, notModified: false };
         }
-        if (response.status === 404) {
-          throw new GitHubError("not_found", "GitHub resource not found or inaccessible", { status: 404 });
+        const text = await readResponseTextWithSignal(response, controller.signal);
+        if (text.trim().length === 0) {
+          return { status: response.status, headers: response.headers, data: null, notModified: false };
         }
-        if (response.status === 422) {
-          throw new GitHubError("validation_failed", "GitHub validation failed", { status: 422 });
+        try {
+          return {
+            status: response.status,
+            headers: response.headers,
+            data: JSON.parse(text) as unknown,
+            notModified: false,
+          };
+        } catch {
+          throw new GitHubError("network_unknown", "GitHub returned invalid JSON");
         }
-        throw new GitHubError("network_unknown", `GitHub HTTP ${response.status}`, {
-          status: response.status,
-        });
-      }
-      if (response.status === 204) {
-        return { status: 204, headers: response.headers, data: null, notModified: false };
-      }
-      if (options.rawText === true) {
-        const data =
-          options.rawTextLimit === undefined
-            ? await response.text()
-            : await readResponseTail(response, options.rawTextLimit);
-        return { status: response.status, headers: response.headers, data, notModified: false };
-      }
-      const text = await response.text();
-      if (text.trim().length === 0) {
-        return { status: response.status, headers: response.headers, data: null, notModified: false };
-      }
-      try {
-        return {
-          status: response.status,
-          headers: response.headers,
-          data: JSON.parse(text) as unknown,
-          notModified: false,
-        };
-      } catch {
-        throw new GitHubError("network_unknown", "GitHub returned invalid JSON");
+      } catch (error) {
+        if (error instanceof GitHubError) throw error;
+        if (controller.signal.aborted || isAbortError(error)) {
+          this.logger.warn("github.request_failed", {
+            method,
+            path: logPath,
+            errorCode: "network_unknown",
+            durationMs: Date.now() - startedAt,
+          });
+          throw new GitHubError("network_unknown", "GitHub request timed out");
+        }
+        throw new GitHubError("network_unknown", "GitHub response read failed");
+      } finally {
+        clearTimeout(timer);
       }
     };
     if (method === "GET") {
-      const key = `${method}:${url}:${conditionalHeaders["If-None-Match"] ?? ""}:${conditionalHeaders["If-Modified-Since"] ?? ""}`;
+      const readMode = options.rawText === true ? `raw:${options.rawTextLimit ?? "all"}` : "json";
+      const key = `${method}:${url}:${priority}:${readMode}:${conditionalHeaders["If-None-Match"] ?? ""}:${conditionalHeaders["If-Modified-Since"] ?? ""}`;
       return await this.governor.singleFlight(key, execute);
     }
     return await execute();
@@ -472,29 +650,44 @@ export class GitHubClient {
     return (await this.requestRaw(method, path, options)).data;
   }
 
-  async getAuthenticatedUser(): Promise<GitHubUser> {
-    const data = asRecord(await this.request("GET", "/user"));
+  async getAuthenticatedUser(priority: RequestPriority = "review"): Promise<GitHubUser> {
+    const data = asRecord(await this.request("GET", "/user", { priority }));
     const id = data.id;
     const login = data.login;
-    if (typeof id !== "number" || typeof login !== "string") {
+    if (
+      typeof id !== "number" ||
+      !Number.isSafeInteger(id) ||
+      id <= 0 ||
+      typeof login !== "string" ||
+      login.trim().length === 0
+    ) {
       throw new GitHubError("network_unknown", "GitHub /user response was incomplete");
     }
     return { id, login, principal: `${id}:${login}` };
   }
 
-  async getPull(owner: string, repo: string, number: number): Promise<Record<string, unknown>> {
-    return asRecord(await this.request("GET", `/repos/${owner}/${repo}/pulls/${number}`));
+  async getPull(
+    owner: string,
+    repo: string,
+    number: number,
+    priority: RequestPriority = "review",
+  ): Promise<Record<string, unknown>> {
+    return asRecord(await this.request("GET", `/repos/${owner}/${repo}/pulls/${number}`, { priority }));
   }
 
   async listOpenPulls(
     owner: string,
     repo: string,
     prior?: StreamPrior<readonly PullSummary[]>,
+    priority: RequestPriority = "poll",
   ): Promise<OpenPullsResult> {
     const path = `/repos/${owner}/${repo}/pulls?state=open&per_page=100&page=1`;
     const conditional = priorConditional(prior);
-    const first = await this.requestRaw("GET", path, { priority: "poll", ...(conditional === undefined ? {} : { conditional }) });
-    if (first.notModified && prior?.cached !== undefined) {
+    const first = await this.requestRaw("GET", path, { priority, ...(conditional === undefined ? {} : { conditional }) });
+    if (first.notModified) {
+      if (prior?.cached === undefined) {
+        throw new GitHubError("network_unknown", "GitHub returned 304 without cached pull data");
+      }
       return {
         pulls: prior.cached,
         complete: true,
@@ -504,16 +697,27 @@ export class GitHubClient {
     }
     const pulls: PullSummary[] = [];
     let complete = true;
-    let pageData = Array.isArray(first.data) ? first.data : [];
+    let singlePage = true;
+    let pageData: readonly unknown[] | undefined = Array.isArray(first.data)
+      ? first.data
+      : undefined;
     for (let page = 1; page <= 30; page += 1) {
       if (page > 1) {
+        singlePage = false;
         const data = await this.request("GET", `/repos/${owner}/${repo}/pulls?state=open&per_page=100&page=${page}`, {
-          priority: "poll",
+          priority,
         });
-        pageData = Array.isArray(data) ? data : [];
+        pageData = Array.isArray(data) ? data : undefined;
+      }
+      if (pageData === undefined) {
+        complete = false;
+        break;
       }
       for (const item of pageData) {
-        if (typeof item !== "object" || item === null) continue;
+        if (typeof item !== "object" || item === null || Array.isArray(item)) {
+          complete = false;
+          continue;
+        }
         pulls.push(pullSummaryFromRecord(owner, repo, item as Record<string, unknown>));
       }
       if (pageData.length < 100) break;
@@ -523,7 +727,7 @@ export class GitHubClient {
       pulls,
       complete,
       notModified: false,
-      validator: validatorFromHeaders(first.headers, complete, `pulls:${pulls.length}`),
+      validator: validatorFromHeaders(singlePage ? first.headers : undefined, complete, `pulls:${pulls.length}`),
     };
   }
 
@@ -537,7 +741,10 @@ export class GitHubClient {
     const path = `/repos/${owner}/${repo}/pulls/${number}/files?per_page=100&page=1`;
     const conditional = priorConditional(prior);
     const first = await this.requestRaw("GET", path, { priority, ...(conditional === undefined ? {} : { conditional }) });
-    if (first.notModified && prior?.cached !== undefined) {
+    if (first.notModified) {
+      if (prior?.cached === undefined) {
+        throw new GitHubError("network_unknown", "GitHub returned 304 without cached file data");
+      }
       return {
         files: prior.cached,
         complete: true,
@@ -547,23 +754,46 @@ export class GitHubClient {
     }
     const files: PullFile[] = [];
     let complete = true;
-    let pageData = Array.isArray(first.data) ? first.data : [];
+    let singlePage = true;
+    let pageData: readonly unknown[] | undefined = Array.isArray(first.data)
+      ? first.data
+      : undefined;
     for (let page = 1; page <= 30; page += 1) {
       if (page > 1) {
+        singlePage = false;
         const data = await this.request("GET", `/repos/${owner}/${repo}/pulls/${number}/files?per_page=100&page=${page}`, {
           priority,
         });
-        pageData = Array.isArray(data) ? data : [];
+        pageData = Array.isArray(data) ? data : undefined;
+      }
+      if (pageData === undefined) {
+        complete = false;
+        break;
       }
       for (const item of pageData) {
-        if (typeof item !== "object" || item === null) continue;
+        if (typeof item !== "object" || item === null || Array.isArray(item)) {
+          complete = false;
+          continue;
+        }
         const record = item as Record<string, unknown>;
+        if (
+          typeof record.filename !== "string" ||
+          record.filename.trim().length === 0 ||
+          typeof record.status !== "string" ||
+          record.status.trim().length === 0 ||
+          typeof record.additions !== "number" ||
+          typeof record.deletions !== "number" ||
+          typeof record.changes !== "number"
+        ) {
+          complete = false;
+          continue;
+        }
         files.push({
-          filename: String(record.filename ?? ""),
-          status: String(record.status ?? "modified"),
-          additions: Number(record.additions ?? 0),
-          deletions: Number(record.deletions ?? 0),
-          changes: Number(record.changes ?? 0),
+          filename: record.filename,
+          status: record.status,
+          additions: record.additions,
+          deletions: record.deletions,
+          changes: record.changes,
           ...(typeof record.patch === "string" ? { patch: record.patch } : {}),
         });
       }
@@ -577,7 +807,7 @@ export class GitHubClient {
       files,
       complete,
       notModified: false,
-      validator: validatorFromHeaders(first.headers, complete, `files:${files.length}`),
+      validator: validatorFromHeaders(singlePage ? first.headers : undefined, complete, `files:${files.length}`),
     };
   }
 
@@ -631,7 +861,10 @@ export class GitHubClient {
     const firstPath = `${path}?per_page=100&page=1`;
     const conditional = priorConditional(prior);
     const first = await this.requestRaw("GET", firstPath, { priority, ...(conditional === undefined ? {} : { conditional }) });
-    if (first.notModified && prior?.cached !== undefined) {
+    if (first.notModified) {
+      if (prior?.cached === undefined) {
+        throw new GitHubError("network_unknown", "GitHub returned 304 without cached discussion data");
+      }
       return {
         items: prior.cached,
         complete: true,
@@ -641,25 +874,50 @@ export class GitHubClient {
     }
     const items: DiscussionItem[] = [];
     let complete = true;
-    let pageData = Array.isArray(first.data) ? first.data : [];
+    let singlePage = true;
+    let pageData: readonly unknown[] | undefined = Array.isArray(first.data)
+      ? first.data
+      : undefined;
     for (let page = 1; page <= 30; page += 1) {
       if (page > 1) {
+        singlePage = false;
         const data = await this.request("GET", `${path}?per_page=100&page=${page}`, { priority });
-        pageData = Array.isArray(data) ? data : [];
+        pageData = Array.isArray(data) ? data : undefined;
+      }
+      if (pageData === undefined) {
+        complete = false;
+        break;
       }
       for (const item of pageData) {
-        if (typeof item !== "object" || item === null) continue;
+        if (typeof item !== "object" || item === null || Array.isArray(item)) {
+          complete = false;
+          continue;
+        }
         const record = item as Record<string, unknown>;
         const user = asRecord(record.user);
+        const id =
+          typeof record.id === "number" || typeof record.id === "string"
+            ? String(record.id)
+            : "";
+        if (
+          id.length === 0 ||
+          typeof user.login !== "string" ||
+          user.login.trim().length === 0 ||
+          typeof record.body !== "string"
+        ) {
+          complete = false;
+          continue;
+        }
         items.push({
-          id: String(record.id ?? ""),
-          author: String(user.login ?? ""),
-          body: String(record.body ?? ""),
+          id,
+          author: user.login,
+          body: record.body,
           ...(typeof record.created_at === "string" ? { createdAt: record.created_at } : {}),
           ...(typeof record.updated_at === "string" ? { updatedAt: record.updated_at } : {}),
-          ...(record.in_reply_to_id === undefined
-            ? {}
-            : { inReplyToId: String(record.in_reply_to_id) }),
+          ...(typeof record.in_reply_to_id === "string" ||
+            typeof record.in_reply_to_id === "number"
+            ? { inReplyToId: String(record.in_reply_to_id) }
+            : {}),
         });
       }
       if (pageData.length < 100) break;
@@ -672,43 +930,33 @@ export class GitHubClient {
       items,
       complete,
       notModified: false,
-      validator: validatorFromHeaders(first.headers, complete, `discussion:${items.length}`),
+      validator: validatorFromHeaders(singlePage ? first.headers : undefined, complete, `discussion:${items.length}`),
     };
   }
 
-  async getContent(repoFullName: string, path: string, ref: string): Promise<string> {
-    const encodedPath = path
-      .split("/")
-      .map((part) => encodeURIComponent(part))
-      .join("/");
-    const data = asRecord(
-      await this.request(
-        "GET",
-        `/repos/${repoFullName}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`,
-      ),
-    );
-    const content = data.content;
-    if (typeof content === "string") {
-      const encoding = data.encoding;
-      if (encoding === "base64") return Buffer.from(content.replace(/\n/g, ""), "base64").toString("utf8");
-      return content;
-    }
-    throw new GitHubError("not_found", "GitHub contents response has no file content");
-  }
-
-  async listUserTeams(): Promise<readonly string[]> {
+  async listUserTeams(): Promise<UserTeamsResult> {
     const slugs: string[] = [];
+    let complete = true;
     for (let page = 1; page <= 20; page += 1) {
       const data = await this.request("GET", `/user/teams?per_page=100&page=${page}`, { priority: "poll" });
-      if (!Array.isArray(data)) break;
+      if (!Array.isArray(data)) return { teams: slugs, complete: false };
       for (const item of data) {
-        if (typeof item !== "object" || item === null) continue;
+        if (typeof item !== "object" || item === null || Array.isArray(item)) {
+          complete = false;
+          continue;
+        }
         const record = item as Record<string, unknown>;
-        if (typeof record.slug === "string") slugs.push(record.slug);
+        if (typeof record.slug !== "string" || record.slug.trim().length === 0) {
+          complete = false;
+          continue;
+        }
+        const org = asRecord(record.organization).login;
+        slugs.push(typeof org === "string" && org.trim().length > 0 ? `${org}/${record.slug}` : record.slug);
       }
-      if (data.length < 100) break;
+      if (data.length < 100) return { teams: slugs, complete: true };
+      if (page === 20) complete = false;
     }
-    return slugs;
+    return { teams: slugs, complete };
   }
 
   async createReview(
@@ -721,7 +969,7 @@ export class GitHubClient {
       readonly body: string;
       readonly comments: readonly InlineDraft[];
     },
-  ): Promise<{ readonly id: string; readonly remoteBody: string }> {
+  ): Promise<{ readonly id: string }> {
     const data = asRecord(
       await this.request("POST", `/repos/${owner}/${repo}/pulls/${number}/reviews`, {
         body: {
@@ -737,7 +985,7 @@ export class GitHubClient {
         },
       }),
     );
-    return { id: String(data.id ?? ""), remoteBody: input.body };
+    return { id: writeResponseId(data, "createReview") };
   }
 
   async createIssueComment(
@@ -749,7 +997,7 @@ export class GitHubClient {
     const data = asRecord(
       await this.request("POST", `/repos/${owner}/${repo}/issues/${number}/comments`, { body: { body } }),
     );
-    return { id: String(data.id ?? "") };
+    return { id: writeResponseId(data, "createIssueComment") };
   }
 
   async replyToReviewComment(
@@ -759,17 +1007,21 @@ export class GitHubClient {
     commentId: string,
     body: string,
   ): Promise<{ readonly id: string }> {
+    if (!isValidCommentId(commentId)) {
+      throw new GitHubError("validation_failed", "commentId must be a positive integer");
+    }
     const data = asRecord(
       await this.request(
         "POST",
-        `/repos/${owner}/${repo}/pulls/${number}/comments/${commentId}/replies`,
+        `/repos/${owner}/${repo}/pulls/${number}/comments/${encodeURIComponent(commentId)}/replies`,
         { body: { body } },
       ),
     );
-    return { id: String(data.id ?? "") };
+    return { id: writeResponseId(data, "replyToReviewComment") };
   }
 
   async resolveThread(threadNodeId: string, resolve: boolean): Promise<{ readonly id: string }> {
+    const mutationName = resolve ? "resolveReviewThread" : "unresolveReviewThread";
     const mutation = resolve
       ? "mutation($threadId:ID!){resolveReviewThread(input:{threadId:$threadId}){thread{id}}}"
       : "mutation($threadId:ID!){unresolveReviewThread(input:{threadId:$threadId}){thread{id}}}";
@@ -781,11 +1033,23 @@ export class GitHubClient {
         body: { query: mutation, variables: { threadId: threadNodeId } },
       }),
     );
-    const result = asRecord(asRecord(asRecord(asRecord(data.data).resolveReviewThread).thread));
-    const id =
-      typeof result.id === "string" && result.id.length > 0
-        ? result.id
-        : threadNodeId;
+    if (Array.isArray(data.errors) && data.errors.length > 0) {
+      const first = asRecord(data.errors[0]);
+      const type = typeof first.type === "string" ? first.type : "";
+      const code =
+        type === "NOT_FOUND"
+          ? "not_found"
+          : type === "FORBIDDEN"
+            ? "permission_denied"
+            : "validation_failed";
+      const message = typeof first.message === "string" ? first.message : "GraphQL mutation failed";
+      throw new GitHubError(code, message);
+    }
+    const result = asRecord(asRecord(asRecord(asRecord(data.data)[mutationName]).thread));
+    const id = result.id;
+    if (typeof id !== "string" || id.length === 0) {
+      throw new GitHubError("validation_failed", `${mutationName} returned no thread id`);
+    }
     return { id };
   }
 
@@ -795,22 +1059,26 @@ export class GitHubClient {
     number: number,
     marker: string,
   ): Promise<readonly MarkerMatch[]> {
+    if (!isValidIntentMarker(marker)) return [];
     const matches: MarkerMatch[] = [];
     const reviews = await this.listReviews(owner, repo, number);
     for (const item of reviews.items) {
-      if (item.body.includes(marker)) matches.push({ type: "review", id: item.id, body: item.body });
+      if (item.body.trimEnd().endsWith(marker)) matches.push({ type: "review", id: item.id, body: item.body });
     }
     const issueComments = await this.listIssueComments(owner, repo, number);
     for (const item of issueComments.items) {
-      if (item.body.includes(marker)) {
+      if (item.body.trimEnd().endsWith(marker)) {
         matches.push({ type: "issue_comment", id: item.id, body: item.body });
       }
     }
     const reviewComments = await this.listReviewComments(owner, repo, number);
     for (const item of reviewComments.items) {
-      if (item.body.includes(marker)) {
+      if (item.body.trimEnd().endsWith(marker)) {
         matches.push({ type: "review_comment", id: item.id, body: item.body });
       }
+    }
+    if (!reviews.complete || !issueComments.complete || !reviewComments.complete) {
+      throw new GitHubError("network_unknown", "marker search could not read complete discussion history");
     }
     return matches;
   }
@@ -819,7 +1087,12 @@ export class GitHubClient {
     owner: string,
     repo: string,
     ref: string,
-  ): Promise<{ readonly checkRuns: readonly Record<string, unknown>[]; readonly complete: boolean }> {
+    priority: RequestPriority = "review",
+  ): Promise<{
+    readonly checkRuns: readonly Record<string, unknown>[];
+    readonly complete: boolean;
+    readonly totalCount?: number;
+  }> {
     const checkRuns: Record<string, unknown>[] = [];
     let complete = true;
     let expectedTotal: number | undefined;
@@ -828,12 +1101,23 @@ export class GitHubClient {
         await this.request(
           "GET",
           `/repos/${owner}/${repo}/commits/${ref}/check-runs?per_page=100&page=${page}`,
+          { priority },
         ),
       );
-      if (!Array.isArray(data.check_runs)) return { checkRuns, complete: false };
+      if (!Array.isArray(data.check_runs)) {
+        return {
+          checkRuns,
+          complete: false,
+          ...(expectedTotal === undefined ? {} : { totalCount: expectedTotal }),
+        };
+      }
       const runs = data.check_runs;
       for (const run of runs) {
-        if (typeof run === "object" && run !== null) checkRuns.push(run as Record<string, unknown>);
+        if (typeof run === "object" && run !== null && !Array.isArray(run)) {
+          checkRuns.push(run as Record<string, unknown>);
+        } else {
+          complete = false;
+        }
       }
       const totalCount = typeof data.total_count === "number" ? data.total_count : undefined;
       if (totalCount !== undefined) expectedTotal = totalCount;
@@ -842,19 +1126,28 @@ export class GitHubClient {
       if (page === 20) complete = false;
     }
     if (expectedTotal !== undefined && checkRuns.length < expectedTotal) complete = false;
-    return { checkRuns, complete };
+    return {
+      checkRuns,
+      complete,
+      ...(expectedTotal === undefined ? {} : { totalCount: expectedTotal }),
+    };
   }
 
-  async listCheckRunAnnotations(
+  private async fetchCheckRunAnnotations(
     owner: string,
     repo: string,
     checkRunId: string,
-  ): Promise<readonly CheckAnnotationEvidence[]> {
+    priority: RequestPriority,
+  ): Promise<{
+    readonly annotations: readonly CheckAnnotationEvidence[];
+    readonly fetchedCount: number;
+  }> {
     const data = await this.request(
       "GET",
       `/repos/${owner}/${repo}/check-runs/${checkRunId}/annotations?per_page=100`,
+      { priority },
     );
-    if (!Array.isArray(data)) return [];
+    if (!Array.isArray(data)) return { annotations: [], fetchedCount: 0 };
     const annotations: CheckAnnotationEvidence[] = [];
     for (const item of data) {
       if (typeof item !== "object" || item === null) continue;
@@ -869,13 +1162,24 @@ export class GitHubClient {
         message: String(record.message ?? ""),
       });
     }
-    return annotations.slice(0, 50);
+    return { annotations: annotations.slice(0, 50), fetchedCount: annotations.length };
+  }
+
+  async listCheckRunAnnotations(
+    owner: string,
+    repo: string,
+    checkRunId: string,
+    priority: RequestPriority = "review",
+  ): Promise<readonly CheckAnnotationEvidence[]> {
+    const result = await this.fetchCheckRunAnnotations(owner, repo, checkRunId, priority);
+    return result.annotations;
   }
 
   async listCommitStatuses(
     owner: string,
     repo: string,
     ref: string,
+    priority: RequestPriority = "review",
   ): Promise<{ readonly statuses: readonly CommitStatusEvidence[]; readonly complete: boolean }> {
     const statuses: CommitStatusEvidence[] = [];
     let complete = true;
@@ -885,16 +1189,29 @@ export class GitHubClient {
         await this.request(
           "GET",
           `/repos/${owner}/${repo}/commits/${ref}/status?per_page=100&page=${page}`,
+          { priority },
         ),
       );
       const items = Array.isArray(data.statuses) ? data.statuses : null;
       if (items === null) return { statuses, complete: false };
       for (const item of items) {
-        if (typeof item !== "object" || item === null) continue;
+        if (typeof item !== "object" || item === null || Array.isArray(item)) {
+          complete = false;
+          continue;
+        }
         const record = item as Record<string, unknown>;
+        if (
+          typeof record.context !== "string" ||
+          record.context.trim().length === 0 ||
+          typeof record.state !== "string" ||
+          record.state.trim().length === 0
+        ) {
+          complete = false;
+          continue;
+        }
         statuses.push({
-          context: String(record.context ?? ""),
-          state: String(record.state ?? ""),
+          context: record.context,
+          state: record.state,
           ...(typeof record.description === "string" ? { description: record.description } : {}),
           ...(typeof record.target_url === "string" ? { targetUrl: record.target_url } : {}),
         });
@@ -909,12 +1226,17 @@ export class GitHubClient {
     return { statuses, complete };
   }
 
-  async getJobLogExcerpt(owner: string, repo: string, jobId: string): Promise<CheckRunLog> {
+  async getJobLogExcerpt(
+    owner: string,
+    repo: string,
+    jobId: string,
+    priority: RequestPriority = "review",
+  ): Promise<CheckRunLog> {
     try {
       const response = await this.requestRaw(
         "GET",
         `/repos/${owner}/${repo}/actions/jobs/${jobId}/logs`,
-        { rawText: true, rawTextLimit: 1_000_000 },
+        { rawText: true, rawTextLimit: 1_000_000, priority },
       );
       const text = typeof response.data === "string" ? response.data : "";
       if (text.trim().length === 0) return { status: "unavailable", error: "empty_log" };
@@ -932,10 +1254,11 @@ export class GitHubClient {
     owner: string,
     repo: string,
     headSha: string,
+    priority: RequestPriority = "review",
   ): Promise<CIEvidence> {
     try {
-      const checksResult = await this.listCheckRuns(owner, repo, headSha);
-      const statusResult = await this.listCommitStatuses(owner, repo, headSha);
+      const checksResult = await this.listCheckRuns(owner, repo, headSha, priority);
+      const statusResult = await this.listCommitStatuses(owner, repo, headSha, priority);
       let passed = 0;
       let failed = 0;
       let cancelled = 0;
@@ -959,12 +1282,20 @@ export class GitHubClient {
         const jobId = detailsUrl === undefined ? undefined : /\/actions\/runs\/\d+\/job\/(\d+)/.exec(detailsUrl)?.[1];
         const output = asRecord(raw.output);
         let annotations: readonly CheckAnnotationEvidence[] = [];
+        let fetchedAnnotationCount = 0;
         let annotationError: string | undefined;
         const annotationCount =
           typeof output.annotations_count === "number" ? output.annotations_count : 0;
         if (annotationCount > 0) {
           try {
-            annotations = await this.listCheckRunAnnotations(owner, repo, id);
+            const annotationResult = await this.fetchCheckRunAnnotations(
+              owner,
+              repo,
+              id,
+              priority,
+            );
+            annotations = annotationResult.annotations;
+            fetchedAnnotationCount = annotationResult.fetchedCount;
           } catch (error) {
             if (isFatalGitHubError(error)) throw error;
             annotationError =
@@ -972,7 +1303,7 @@ export class GitHubClient {
           }
         }
         const annotationsComplete =
-          annotationError === undefined && annotations.length >= annotationCount;
+          annotationError === undefined && fetchedAnnotationCount >= annotationCount;
         let log: CheckRunLog = { status: "not_attempted" };
         if (
           status === "completed" &&
@@ -984,7 +1315,7 @@ export class GitHubClient {
           logBudget > 0
         ) {
           logBudget -= 1;
-          log = await this.getJobLogExcerpt(owner, repo, jobId);
+          log = await this.getJobLogExcerpt(owner, repo, jobId, priority);
         }
         relevant.push({
           id,
@@ -1004,7 +1335,7 @@ export class GitHubClient {
       }
       return {
         status: "available",
-        totalCount: checksResult.checkRuns.length,
+        totalCount: checksResult.totalCount ?? checksResult.checkRuns.length,
         passedCount: passed,
         failedCount: failed,
         cancelledCount: cancelled,
@@ -1032,8 +1363,9 @@ export class GitHubClient {
     repo: string,
     number: number,
     prior?: EvidencePrior,
-    options?: { readonly includeCI?: boolean },
+    options?: { readonly includeCI?: boolean; readonly priority?: RequestPriority },
   ): Promise<PullEvidence> {
+    // Polling callers omit includeCI/priority; review callers include CI evidence.
     return await fetchEvidence(this, owner, repo, number, prior, options);
   }
 }
@@ -1060,12 +1392,12 @@ function reusedValidator<T>(prior: StreamPrior<T>): StreamValidator {
 }
 
 function validatorFromHeaders(
-  headers: Headers,
+  headers: Headers | undefined,
   complete: boolean,
   coverageBoundary: string,
 ): StreamValidator {
-  const etag = headers.get("etag");
-  const lastModified = headers.get("last-modified");
+  const etag = headers?.get("etag") ?? null;
+  const lastModified = headers?.get("last-modified") ?? null;
   return {
     complete,
     ...(etag !== null && etag.length > 0 ? { etag } : {}),
@@ -1108,6 +1440,21 @@ function pullSummaryFromRecord(
   const base = asRecord(record.base);
   const headRepo = asRecord(head.repo);
   const baseRepo = asRecord(base.repo);
+  const number = record.number;
+  const user = asRecord(record.user);
+  if (
+    typeof number !== "number" ||
+    !Number.isSafeInteger(number) ||
+    number <= 0 ||
+    typeof head.sha !== "string" ||
+    head.sha.trim().length === 0 ||
+    typeof base.sha !== "string" ||
+    base.sha.trim().length === 0 ||
+    typeof user.login !== "string" ||
+    user.login.trim().length === 0
+  ) {
+    throw new GitHubError("network_unknown", "GitHub pull request response was incomplete");
+  }
   const headRepoFullName =
     typeof headRepo.full_name === "string" ? headRepo.full_name : `${owner}/${repo}`;
   const baseRepoFullName =
@@ -1119,22 +1466,29 @@ function pullSummaryFromRecord(
     : [];
   const requestedTeams = Array.isArray(record.requested_teams)
     ? record.requested_teams
-        .map((entry) => asRecord(entry).slug)
+        .map((entry) => {
+          const team = asRecord(entry);
+          if (typeof team.slug !== "string") return undefined;
+          const org = asRecord(team.organization).login;
+          return typeof org === "string" && org.trim().length > 0
+            ? `${org}/${team.slug}`
+            : team.slug;
+        })
         .filter((slug): slug is string => typeof slug === "string")
     : [];
   return {
     owner,
     repo,
     repoFullName: `${owner}/${repo}`,
-    number: Number(record.number ?? 0),
+    number,
     title: String(record.title ?? ""),
     body: String(record.body ?? ""),
     state: String(record.state ?? "open"),
     draft: Boolean(record.draft ?? false),
     merged: Boolean(record.merged ?? false),
-    userLogin: String(asRecord(record.user).login ?? ""),
-    baseSha: String(base.sha ?? ""),
-    headSha: String(head.sha ?? ""),
+    userLogin: user.login,
+    baseSha: base.sha,
+    headSha: head.sha,
     headRepoFullName,
     baseRepoFullName,
     requestedReviewers,
@@ -1145,14 +1499,41 @@ function pullSummaryFromRecord(
 
 const repoSegmentPattern = /^[A-Za-z0-9_.-]+$/;
 
+const WATCH_ACTIONS: ReadonlySet<string> = new Set([
+  "comment",
+  "approve",
+  "reply",
+  "resolve_thread",
+]);
+
+export type WatchAction = "comment" | "approve" | "reply" | "resolve_thread";
+
+export function isWatchAction(value: unknown): value is WatchAction {
+  return typeof value === "string" && WATCH_ACTIONS.has(value);
+}
+
+export function isValidRepoFullName(value: string): boolean {
+  const parts = value.split("/");
+  return parts.length === 2 && parts.every((part) => isValidRepoSegment(part));
+}
+
 export function isValidRepoSegment(value: string): boolean {
-  return repoSegmentPattern.test(value) && value !== "." && value !== "..";
+  return (
+    repoSegmentPattern.test(value) &&
+    !/^\.+$/.test(value) &&
+    !value.startsWith("-")
+  );
 }
 
 function parseGitHubUrl(input: string, label: string): URL {
+  const trimmed = input.trim();
+  const authority = /^https?:\/\/([^/?#]*)/i.exec(trimmed)?.[1];
+  if (authority !== undefined && (authority.includes("@") || authority.includes(":"))) {
+    throw new GitHubError("invalid_url", `only https://github.com ${label.toLowerCase()} URLs without ports or userinfo are accepted`);
+  }
   let parsed: URL;
   try {
-    parsed = new URL(input.trim());
+    parsed = new URL(trimmed);
   } catch {
     throw new GitHubError("invalid_url", `${label} is not a valid URL`);
   }
@@ -1179,6 +1560,9 @@ export function parsePrUrl(url: string): ParsedPrUrl {
   const number = Number(match[3]);
   if (owner === undefined || repo === undefined || !Number.isSafeInteger(number)) {
     throw new GitHubError("invalid_url", "PR URL is incomplete");
+  }
+  if (!isValidRepoSegment(owner) || !isValidRepoSegment(repo)) {
+    throw new GitHubError("invalid_url", "PR URL owner and repository must be valid GitHub segments");
   }
   return {
     owner,
@@ -1251,17 +1635,19 @@ export async function fetchEvidence(
   repo: string,
   number: number,
   prior?: EvidencePrior,
-  options: { readonly includeCI?: boolean } = {},
+  options: { readonly includeCI?: boolean; readonly priority?: RequestPriority } = {},
 ): Promise<PullEvidence> {
-  const pull = await client.getPull(owner, repo, number);
+  // Polling callers omit includeCI/priority; review callers include CI evidence.
+  const priority = options.priority ?? (options.includeCI === true ? "review" : "poll");
+  const pull = await client.getPull(owner, repo, number, priority);
   const summary = pullSummaryFromRecord(owner, repo, pull);
-  const fileResult = await client.listPullFiles(owner, repo, number, "review", prior?.files);
-  const issueComments = await client.listIssueComments(owner, repo, number, "review", prior?.issueComments);
-  const reviewComments = await client.listReviewComments(owner, repo, number, "review", prior?.reviewComments);
-  const reviews = await client.listReviews(owner, repo, number, "review", prior?.reviews);
+  const fileResult = await client.listPullFiles(owner, repo, number, priority, prior?.files);
+  const issueComments = await client.listIssueComments(owner, repo, number, priority, prior?.issueComments);
+  const reviewComments = await client.listReviewComments(owner, repo, number, priority, prior?.reviewComments);
+  const reviews = await client.listReviews(owner, repo, number, priority, prior?.reviews);
   const ci =
     options.includeCI === true
-      ? await client.fetchCIEvidence(owner, repo, summary.headSha)
+      ? await client.fetchCIEvidence(owner, repo, summary.headSha, priority)
       : undefined;
   const discussionComplete =
     issueComments.complete && reviewComments.complete && reviews.complete;
@@ -1278,6 +1664,7 @@ export async function fetchEvidence(
     userLogin: summary.userLogin,
     baseSha: summary.baseSha,
     headSha: summary.headSha,
+    // Legacy field name; the PR base SHA is stored here because no merge-base comparison is fetched.
     mergeBaseSha: summary.baseSha,
     headRepoFullName: summary.headRepoFullName,
     baseRepoFullName: summary.baseRepoFullName,
@@ -1319,7 +1706,8 @@ export function matchRequestedReviewer(input: {
   readonly userTeams?: readonly string[];
   readonly teamsUnavailable?: boolean;
 }): ReviewerMatch {
-  if (input.requestedReviewers.includes(input.principalLogin)) {
+  const principal = input.principalLogin.toLowerCase();
+  if (input.requestedReviewers.some((reviewer) => reviewer.toLowerCase() === principal)) {
     return { state: "matched", reason: "direct_request" };
   }
   if (input.requestedTeams.length === 0) {
@@ -1328,33 +1716,81 @@ export function matchRequestedReviewer(input: {
   if (input.teamsUnavailable === true || input.userTeams === undefined) {
     return { state: "unevaluable", reason: "team_membership_unavailable" };
   }
+  const userTeams = new Set(input.userTeams.map((team) => team.toLowerCase()));
+  let orgIdentityUnavailable = false;
   for (const team of input.requestedTeams) {
-    if (input.userTeams.includes(team)) {
+    const normalized = team.toLowerCase();
+    if (!normalized.includes("/")) {
+      orgIdentityUnavailable = true;
+      continue;
+    }
+    if (userTeams.has(normalized)) {
       return { state: "matched", reason: `team:${team}` };
     }
   }
+  for (const team of input.userTeams) {
+    if (!team.includes("/")) {
+      orgIdentityUnavailable = true;
+      continue;
+    }
+  }
+  if (orgIdentityUnavailable) {
+    return { state: "unevaluable", reason: "team_identity_unavailable" };
+  }
   return { state: "not_matched", reason: "team_not_member" };
+}
+
+export const COMMENT_ID_PATTERN = /^[1-9][0-9]*$/;
+
+export function isValidCommentId(commentId: string): boolean {
+  return COMMENT_ID_PATTERN.test(commentId);
+}
+
+export const INTENT_MARKER_PATTERN = /^<!-- talking-cricket-intent:[A-Za-z0-9_-]+ -->$/;
+
+export function isValidIntentMarker(marker: string): boolean {
+  return INTENT_MARKER_PATTERN.test(marker);
+}
+
+export const INTENT_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+export function isValidIntentId(intentId: string): boolean {
+  return INTENT_ID_PATTERN.test(intentId);
+}
+
+export function intentMarkerText(intentId: string): string {
+  return `<!-- talking-cricket-intent:${intentId} -->`;
+}
+
+function hasRecordedIntentMarker(
+  body: string,
+  knownMarkers: ReadonlySet<string> | undefined,
+): boolean {
+  if (knownMarkers === undefined || knownMarkers.size === 0) return false;
+  const trailingMarker = /<!-- talking-cricket-intent:[A-Za-z0-9_-]+ -->$/.exec(body.trimEnd());
+  return trailingMarker !== null && knownMarkers.has(trailingMarker[0]);
 }
 
 export function externalActivityDigest(
   evidence: PullEvidence,
   posted?: PostedIds,
+  knownMarkers?: ReadonlySet<string>,
 ): string {
   const externalItems = [
     ...evidence.issueComments.filter(
       (item) =>
         !(posted?.issueComments?.has(item.id) ?? false) &&
-        !item.body.includes("<!-- talking-cricket-intent:"),
+        !hasRecordedIntentMarker(item.body, knownMarkers),
     ),
     ...evidence.reviewComments.filter(
       (item) =>
         !(posted?.reviewComments?.has(item.id) ?? false) &&
-        !item.body.includes("<!-- talking-cricket-intent:"),
+        !hasRecordedIntentMarker(item.body, knownMarkers),
     ),
     ...evidence.reviews.filter(
       (item) =>
         !(posted?.reviews?.has(item.id) ?? false) &&
-        !item.body.includes("<!-- talking-cricket-intent:"),
+        !hasRecordedIntentMarker(item.body, knownMarkers),
     ),
   ];
   const canonical = {

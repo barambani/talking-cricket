@@ -1,7 +1,9 @@
 import { isRecord } from "./json.ts";
+import { readResponseTextWithSignal } from "./github.ts";
 import type { ModelProfile, ProviderId } from "./config.ts";
 import {
   CapacityError,
+  CompactionError,
   checkCapacity,
   compactMessages,
   type ContextMessage,
@@ -70,6 +72,7 @@ export interface ModelDelta {
 
 export interface CompletionOptions {
   readonly onDelta?: (delta: ModelDelta) => void;
+  readonly onCompactionUsage?: (usage: TokenUsage) => void;
 }
 
 export interface Provider {
@@ -82,16 +85,27 @@ export interface Provider {
   ): Promise<ProviderResult>;
 }
 
-async function* readSseData(response: Response): AsyncGenerator<string> {
+export const PROVIDER_REQUEST_TIMEOUT_MS = 300_000;
+
+async function* readSseData(response: Response, signal: AbortSignal): AsyncGenerator<string> {
   const reader = response.body?.getReader();
   if (reader === undefined) return;
+  const onAbort = (): void => {
+    void reader.cancel().catch(() => undefined);
+  };
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
   const decoder = new TextDecoder();
   let buffer = "";
+  let bytes = 0;
   let completed = false;
   try {
     while (true) {
       const { value, done } = await reader.read();
+      if (signal.aborted) throw new Error("aborted");
       if (done) break;
+      bytes += value?.byteLength ?? 0;
+      if (bytes > 10_000_000 || buffer.length > 10_000_000) throw new Error("provider stream too large");
       buffer += decoder.decode(value, { stream: true });
       buffer = buffer.replace(/\r\n/g, "\n");
       let separator = buffer.indexOf("\n\n");
@@ -114,25 +128,39 @@ async function* readSseData(response: Response): AsyncGenerator<string> {
     if (trailing.length > 0) yield trailing.join("\n");
     completed = true;
   } finally {
+    signal.removeEventListener("abort", onAbort);
     if (!completed) await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
+    try {
+      reader.releaseLock();
+    } catch {
+      // The reader may already be released after cancellation.
+    }
   }
 }
 
 function resultFromText(
   text: string,
   usage: TokenUsage,
-  request: ModelRequest,
-  responseId?: string,
+  responseId: string | undefined,
+  parseJson: boolean,
 ): ProviderResult {
   if (text.trim().length === 0) {
     return { kind: "incomplete", message: "provider response has no text", usage };
+  }
+  if (!parseJson) {
+    return {
+      kind: "final",
+      text,
+      parsed: undefined,
+      usage,
+      ...(responseId === undefined ? {} : { responseId }),
+    };
   }
   try {
     return {
       kind: "final",
       text,
-      parsed: parseProviderJsonConstraints(text, request.jsonSchema),
+      parsed: extractJsonText(text),
       usage,
       ...(responseId === undefined ? {} : { responseId }),
     };
@@ -178,7 +206,7 @@ export function reportedUsage(
   const source: UsageSource =
     normalizedInput !== null && normalizedOutput !== null
       ? "reported"
-      : normalizedInput !== null || normalizedOutput !== null
+      : normalizedInput !== null || normalizedOutput !== null || normalizedTotal !== null
         ? "partial"
         : "unavailable";
   return {
@@ -233,11 +261,8 @@ function extractJsonText(text: string): unknown {
   }
 }
 
-function parseProviderJsonConstraints(text: string, jsonSchema?: JsonSchema): unknown {
-  if (jsonSchema === undefined) return undefined;
-  return extractJsonText(text);
-}
-
+// The provider's strict schema guarantee owns response shape; this only checks JSON syntax.
+// Downstream shape validation remains in review.ts validateReport/validateSynthesisDraft.
 function responseTextFromOpenAI(data: Record<string, unknown>): string | undefined {
   if (typeof data.output_text === "string" && data.output_text.length > 0) return data.output_text;
   const output = data.output;
@@ -263,6 +288,22 @@ function responseTextFromOpenAI(data: Record<string, unknown>): string | undefin
   return undefined;
 }
 
+function responseRefusalFromOpenAI(data: Record<string, unknown>): string | undefined {
+  const output = data.output;
+  if (!Array.isArray(output)) return undefined;
+  for (const item of output) {
+    if (!isRecord(item) || item.type !== "message") continue;
+    const content = item.content;
+    if (!Array.isArray(content)) continue;
+    for (const part of content) {
+      if (isRecord(part) && part.type === "refusal" && typeof part.refusal === "string") {
+        return part.refusal;
+      }
+    }
+  }
+  return undefined;
+}
+
 function providerErrorText(data: unknown): string {
   if (!isRecord(data)) return "";
   const error = data.error;
@@ -271,10 +312,39 @@ function providerErrorText(data: unknown): string {
   return typeof data.message === "string" ? data.message : "";
 }
 
-async function streamingHttpError(response: Response): Promise<ProviderResult> {
+async function readProviderJsonObject(
+  response: Response,
+  signal: AbortSignal,
+): Promise<{ readonly data: Record<string, unknown> } | { readonly error: ProviderResult }> {
+  let text: string;
+  try {
+    text = await readResponseTextWithSignal(response, signal);
+  } catch {
+    return {
+      error: {
+        kind: "transport_error",
+        message: signal.aborted ? "provider request timed out" : "provider response body read failed",
+        usage: emptyUsage(),
+        retryable: true,
+      },
+    };
+  }
+  try {
+    const parsed = (text.trim().length === 0 ? {} : JSON.parse(text)) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { data: {} };
+    }
+    return { data: parsed as Record<string, unknown> };
+  } catch {
+    return { data: {} };
+  }
+}
+
+async function streamingHttpError(response: Response, signal: AbortSignal): Promise<ProviderResult> {
   let errorText = "";
   try {
-    const data = (await response.json()) as Record<string, unknown>;
+    const text = await readResponseTextWithSignal(response, signal);
+    const data = (text.trim().length === 0 ? {} : JSON.parse(text)) as Record<string, unknown>;
     errorText = providerErrorText(data);
   } catch {
     // Ignore unreadable error body.
@@ -301,7 +371,8 @@ async function postProviderJson(
   url: string,
   apiKey: string,
   body: Record<string, unknown>,
-  extraHeaders: Readonly<Record<string, string>> = {},
+  extraHeaders: Readonly<Record<string, string>>,
+  signal: AbortSignal,
 ): Promise<PostedProviderRequest> {
   try {
     const response = await fetchImpl(url, {
@@ -312,13 +383,14 @@ async function postProviderJson(
         ...extraHeaders,
       },
       body: JSON.stringify(body),
+      signal,
     });
     return { response };
   } catch {
     return {
       error: {
         kind: "transport_error",
-        message: "provider network request failed",
+        message: signal.aborted ? "provider request timed out" : "provider network request failed",
         usage: emptyUsage(),
         retryable: true,
       },
@@ -360,12 +432,13 @@ async function openSseStream(
   endpoint: string,
   apiKey: string,
   body: Record<string, unknown>,
-  headers: Readonly<Record<string, string>> = {},
+  headers: Readonly<Record<string, string>>,
+  signal: AbortSignal,
 ): Promise<{ readonly kind: "response"; readonly response: Response } | { readonly kind: "error"; readonly result: ProviderResult }> {
-  const posted = await postProviderJson(fetchImpl, endpoint, apiKey, body, headers);
+  const posted = await postProviderJson(fetchImpl, endpoint, apiKey, body, headers, signal);
   if (posted.error !== undefined) return { kind: "error", result: posted.error };
   const response = posted.response;
-  if (!response.ok) return { kind: "error", result: await streamingHttpError(response) };
+  if (!response.ok) return { kind: "error", result: await streamingHttpError(response, signal) };
   return { kind: "response", response };
 }
 
@@ -373,10 +446,11 @@ async function consumeSseEvents(
   response: Response,
   onEvent: (event: Record<string, unknown>) => ProviderResult | undefined,
   onInterrupted: () => ProviderResult,
-  onDone?: () => void,
+  onDone: (() => void) | undefined,
+  signal: AbortSignal,
 ): Promise<ProviderResult | undefined> {
   try {
-    for await (const raw of readSseData(response)) {
+    for await (const raw of readSseData(response, signal)) {
       if (raw === "[DONE]") {
         onDone?.();
         break;
@@ -400,10 +474,12 @@ async function consumeSseEvents(
 export class OpenAIResponsesProvider implements Provider {
   readonly capabilities: ProfileCapabilities;
   private readonly fetchImpl: FetchLike;
+  private readonly timeoutMs: number;
 
-  constructor(profile: ModelProfile, fetchImpl: FetchLike = fetch) {
+  constructor(profile: ModelProfile, fetchImpl: FetchLike = fetch, timeoutMs = PROVIDER_REQUEST_TIMEOUT_MS) {
     this.capabilities = capabilitiesFor(profile);
     this.fetchImpl = fetchImpl;
+    this.timeoutMs = timeoutMs;
   }
 
   async complete(
@@ -412,31 +488,41 @@ export class OpenAIResponsesProvider implements Provider {
     _sessionId: string,
     options?: CompletionOptions,
   ): Promise<ProviderResult> {
-    if (options?.onDelta !== undefined) {
-      return await this.completeStreaming(request, apiKey, options);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      if (options?.onDelta !== undefined) {
+        return await this.completeStreaming(request, apiKey, options, controller.signal);
+      }
+      const body = this.openAiRequestBody(request, false);
+      const posted = await postProviderJson(
+        this.fetchImpl,
+        this.capabilities.endpoint,
+        apiKey,
+        body,
+        {},
+        controller.signal,
+      );
+      if (posted.error !== undefined) return posted.error;
+      const response = posted.response;
+      return await this.parseOpenAiResponse(
+        response,
+        request.jsonSchema !== undefined,
+        controller.signal,
+      );
+    } finally {
+      clearTimeout(timer);
     }
-    const body = this.openAiRequestBody(request, false);
-    const posted = await postProviderJson(this.fetchImpl, this.capabilities.endpoint, apiKey, body);
-    if (posted.error !== undefined) return posted.error;
-    const response = posted.response;
-    return await this.parseOpenAiResponse(response, request);
   }
 
   private async parseOpenAiResponse(
     response: Response,
-    request: ModelRequest,
+    parseJson: boolean,
+    signal: AbortSignal,
   ): Promise<ProviderResult> {
-    let data: Record<string, unknown>;
-    try {
-      const parsed = (await response.json()) as unknown;
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-        data = {};
-      } else {
-        data = parsed as Record<string, unknown>;
-      }
-    } catch {
-      data = {};
-    }
+    const read = await readProviderJsonObject(response, signal);
+    if ("error" in read) return read.error;
+    const data = read.data;
     const usageRaw = isRecord(data.usage) ? data.usage : {};
     const usage = openAiUsage(usageRaw);
     if (!response.ok) {
@@ -458,14 +544,26 @@ export class OpenAIResponsesProvider implements Provider {
       return { kind: "incomplete", message: "provider response incomplete", usage };
     }
     if (statusValue === "failed") {
-      return { kind: "transport_error", message: "provider response failed", usage };
+      return { kind: "transport_error", message: "provider response failed", usage, retryable: false };
+    }
+    if (responseRefusalFromOpenAI(data) !== undefined) {
+      return { kind: "refusal", message: "provider refused request", usage };
     }
     const text = responseTextFromOpenAI(data);
     if (text === undefined || text.trim().length === 0) {
       return { kind: "incomplete", message: "provider response has no text", usage };
     }
+    if (!parseJson) {
+      return {
+        kind: "final",
+        text,
+        parsed: undefined,
+        usage,
+        ...(typeof data.id === "string" ? { responseId: data.id } : {}),
+      };
+    }
     try {
-      const parsed = parseProviderJsonConstraints(text, request.jsonSchema);
+      const parsed = extractJsonText(text);
       return {
         kind: "final",
         text,
@@ -510,17 +608,20 @@ export class OpenAIResponsesProvider implements Provider {
     request: ModelRequest,
     apiKey: string,
     options: CompletionOptions,
+    signal: AbortSignal,
   ): Promise<ProviderResult> {
     const opened = await openSseStream(
       this.fetchImpl,
       this.capabilities.endpoint,
       apiKey,
       this.openAiRequestBody(request, true),
+      {},
+      signal,
     );
     if (opened.kind === "error") return opened.result;
     const response = opened.response;
-    if (!(response.headers.get("content-type") ?? "").includes("text/event-stream")) {
-      return await this.parseOpenAiResponse(response, request);
+    if (!(response.headers.get("content-type") ?? "").toLowerCase().includes("text/event-stream")) {
+      return await this.parseOpenAiResponse(response, request.jsonSchema !== undefined, signal);
     }
     let text = "";
     let responseId: string | undefined;
@@ -584,6 +685,8 @@ export class OpenAIResponsesProvider implements Provider {
         usage: emptyUsage(),
         retryable: true,
       }),
+      undefined,
+      signal,
     );
     if (early !== undefined) return early;
     if (!sawTerminal) {
@@ -598,24 +701,29 @@ export class OpenAIResponsesProvider implements Provider {
       if (typeof finalResponse.id === "string") responseId = finalResponse.id;
       const usageRaw = isRecord(finalResponse.usage) ? finalResponse.usage : {};
       usage = openAiUsage(usageRaw);
+      if (responseRefusalFromOpenAI(finalResponse) !== undefined) refusal = true;
       if (text.length === 0) {
         text = responseTextFromOpenAI(finalResponse) ?? "";
       }
     }
-    if (failed) return { kind: "transport_error", message: "provider response failed", usage };
+    if (failed) {
+      return { kind: "transport_error", message: "provider response failed", usage, retryable: false };
+    }
     if (incomplete) return { kind: "incomplete", message: "provider response incomplete", usage };
     if (refusal) return { kind: "refusal", message: "provider refused request", usage };
-    return resultFromText(text, usage, request, responseId);
+    return resultFromText(text, usage, responseId, request.jsonSchema !== undefined);
   }
 }
 
 export class OpenCodeGoProvider implements Provider {
   readonly capabilities: ProfileCapabilities;
   private readonly fetchImpl: FetchLike;
+  private readonly timeoutMs: number;
 
-  constructor(profile: ModelProfile, fetchImpl: FetchLike = fetch) {
+  constructor(profile: ModelProfile, fetchImpl: FetchLike = fetch, timeoutMs = PROVIDER_REQUEST_TIMEOUT_MS) {
     this.capabilities = capabilitiesFor(profile);
     this.fetchImpl = fetchImpl;
+    this.timeoutMs = timeoutMs;
   }
 
   async complete(
@@ -624,33 +732,41 @@ export class OpenCodeGoProvider implements Provider {
     sessionId: string,
     options?: CompletionOptions,
   ): Promise<ProviderResult> {
-    if (options?.onDelta !== undefined) {
-      return await this.completeStreaming(request, apiKey, sessionId, options);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    try {
+      if (options?.onDelta !== undefined) {
+        return await this.completeStreaming(request, apiKey, sessionId, options, controller.signal);
+      }
+      const body = this.openCodeRequestBody(request, false);
+      const posted = await postProviderJson(
+        this.fetchImpl,
+        this.capabilities.endpoint,
+        apiKey,
+        body,
+        { "x-opencode-session": sessionId },
+        controller.signal,
+      );
+      if (posted.error !== undefined) return posted.error;
+      const response = posted.response;
+      return await this.parseOpenCodeResponse(
+        response,
+        request.jsonSchema !== undefined,
+        controller.signal,
+      );
+    } finally {
+      clearTimeout(timer);
     }
-    const body = this.openCodeRequestBody(request, false);
-    const posted = await postProviderJson(this.fetchImpl, this.capabilities.endpoint, apiKey, body, {
-      "x-opencode-session": sessionId,
-    });
-    if (posted.error !== undefined) return posted.error;
-    const response = posted.response;
-    return await this.parseOpenCodeResponse(response, request);
   }
 
   private async parseOpenCodeResponse(
     response: Response,
-    request: ModelRequest,
+    parseJson: boolean,
+    signal: AbortSignal,
   ): Promise<ProviderResult> {
-    let data: Record<string, unknown>;
-    try {
-      const parsed = (await response.json()) as unknown;
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-        data = {};
-      } else {
-        data = parsed as Record<string, unknown>;
-      }
-    } catch {
-      data = {};
-    }
+    const read = await readProviderJsonObject(response, signal);
+    if ("error" in read) return read.error;
+    const data = read.data;
     const usageRaw = (data.usage ?? {}) as Record<string, unknown>;
     const usageDetails = (usageRaw.completion_tokens_details ?? {}) as Record<string, unknown>;
     const usage = reportedUsage(
@@ -696,8 +812,17 @@ export class OpenCodeGoProvider implements Provider {
     if (typeof content !== "string" || content.trim().length === 0) {
       return { kind: "incomplete", message: "provider returned empty content", usage };
     }
+    if (!parseJson) {
+      return {
+        kind: "final",
+        text: content,
+        parsed: undefined,
+        usage,
+        ...(typeof data.id === "string" ? { responseId: data.id } : {}),
+      };
+    }
     try {
-      const parsed = parseProviderJsonConstraints(content, request.jsonSchema);
+      const parsed = extractJsonText(content);
       return {
         kind: "final",
         text: content,
@@ -740,6 +865,7 @@ export class OpenCodeGoProvider implements Provider {
     apiKey: string,
     sessionId: string,
     options: CompletionOptions,
+    signal: AbortSignal,
   ): Promise<ProviderResult> {
     const opened = await openSseStream(
       this.fetchImpl,
@@ -747,11 +873,12 @@ export class OpenCodeGoProvider implements Provider {
       apiKey,
       this.openCodeRequestBody(request, true),
       { "x-opencode-session": sessionId },
+      signal,
     );
     if (opened.kind === "error") return opened.result;
     const response = opened.response;
-    if (!(response.headers.get("content-type") ?? "").includes("text/event-stream")) {
-      return await this.parseOpenCodeResponse(response, request);
+    if (!(response.headers.get("content-type") ?? "").toLowerCase().includes("text/event-stream")) {
+      return await this.parseOpenCodeResponse(response, request.jsonSchema !== undefined, signal);
     }
     let text = "";
     let responseId: string | undefined;
@@ -804,6 +931,7 @@ export class OpenCodeGoProvider implements Provider {
       () => {
         sawTerminal = true;
       },
+      signal,
     );
     if (early !== undefined) return early;
     if (!sawTerminal) {
@@ -818,16 +946,16 @@ export class OpenCodeGoProvider implements Provider {
     if (finishReason === "content_filter") {
       return { kind: "refusal", message: "provider refused or filtered content", usage };
     }
-    return resultFromText(text, usage, request, responseId);
+    return resultFromText(text, usage, responseId, request.jsonSchema !== undefined);
   }
 }
 
-export function createProvider(profile: ModelProfile, fetchImpl?: FetchLike): Provider {
+export function createProvider(profile: ModelProfile, fetchImpl?: FetchLike, timeoutMs?: number): Provider {
   const capabilities = capabilitiesFor(profile);
   if (capabilities.provider === "openai") {
-    return new OpenAIResponsesProvider(profile, fetchImpl);
+    return new OpenAIResponsesProvider(profile, fetchImpl, timeoutMs);
   }
-  return new OpenCodeGoProvider(profile, fetchImpl);
+  return new OpenCodeGoProvider(profile, fetchImpl, timeoutMs);
 }
 
 export type FakeResponder = (
@@ -902,23 +1030,27 @@ export async function completeGuarded(
       profile: capacityProfile,
       messages: [
         { role: "system", content: system },
-        ...messages.map((message) => ({ role: message.role, content: message.content })),
+        ...messages.map((message) => ({
+          role: message.role,
+          content: message.content,
+          ...(message.reasoningContent === undefined
+            ? {}
+            : { reasoningContent: message.reasoningContent }),
+        })),
       ],
       ...(request.jsonSchema === undefined ? {} : { jsonSchema: request.jsonSchema }),
       outputReserve,
     });
   let check = evaluate();
   if (!check.admissible && messages.length > 2) {
-    const contextMessages: ContextMessage[] = [
-      { role: "system", content: system },
-      ...messages.map((message) => ({
-        role: message.role,
-        content: message.content,
-        ...(message.reasoningContent === undefined
-          ? {}
-          : { reasoningContent: message.reasoningContent }),
-      })),
-    ];
+    const contextMessages: ContextMessage[] = messages.map((message) => ({
+      role: message.role,
+      content: message.content,
+      ...(message.reasoningContent === undefined
+        ? {}
+        : { reasoningContent: message.reasoningContent }),
+    }));
+    let compactionFailure: ProviderResult | undefined;
     try {
       notify("compacting");
       const compacted = await compactMessages(
@@ -942,9 +1074,19 @@ export async function completeGuarded(
           });
           if (!sumCheck.admissible) throw new CapacityError(sumCheck);
           const summary = await provider.complete(sumRequest, apiKey, `${sessionId}:compact`);
-          if (summary.kind !== "final" || summary.text.trim().length === 0) {
+          if (summary.kind !== "final") {
+            compactionFailure = summary;
             throw new CapacityError(check);
           }
+          if (summary.text.trim().length === 0) {
+            compactionFailure = {
+              kind: "incomplete",
+              message: "compaction summary was empty",
+              usage: summary.usage,
+            };
+            throw new CapacityError(check);
+          }
+          options?.onCompactionUsage?.(summary.usage);
           return summary.text;
         },
         2,
@@ -953,12 +1095,20 @@ export async function completeGuarded(
       if (checkpoint !== undefined) {
         system = `${system}\n\n${checkpoint.content}`;
         messages = compacted.slice(1).map((message) => ({
-          role: message.role === "assistant" ? ("assistant" as const) : ("user" as const),
+          role:
+            message.role === "system" || message.role === "user" || message.role === "assistant"
+              ? message.role
+              : ("user" as const),
           content: message.content,
+          ...(message.reasoningContent === undefined
+            ? {}
+            : { reasoningContent: message.reasoningContent }),
         }));
         check = evaluate();
       }
-    } catch {
+    } catch (error) {
+      if (compactionFailure !== undefined) return compactionFailure;
+      if (!(error instanceof CapacityError) && !(error instanceof CompactionError)) throw error;
       // Fall through to explicit capacity rejection; never silently truncate.
     }
   }

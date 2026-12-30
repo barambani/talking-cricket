@@ -121,13 +121,22 @@ export interface WriteIntentRecord {
   readonly updatedAt: number;
 }
 
+export interface WriteAttemptRecord {
+  readonly id: number;
+  readonly intentId: string;
+  readonly attemptNo: number;
+  readonly outcome: string;
+  readonly safeDetailJson: string;
+  readonly createdAt: number;
+}
+
 export type ConfirmationKind =
   | "publish_review"
   | "watch_create"
   | "watch_stop"
   | "watch_reconfirm"
   | "credential_rebind";
-export type ConfirmationStatus = "pending" | "consumed" | "invalidated" | "expired";
+export type ConfirmationStatus = "pending" | "consumed" | "invalidated";
 
 export interface CreateConfirmationInput {
   readonly id: string;
@@ -197,6 +206,23 @@ export interface WatchActivationRecord {
 export interface EventClaimResult {
   readonly claimed: boolean;
   readonly existingOutcome?: string;
+}
+
+export interface EventClaimRecord {
+  readonly activationId: string;
+  readonly eventId: string;
+  readonly stream: string;
+  readonly cycleId: string | null;
+  readonly outcome: string;
+  readonly createdAt: number;
+}
+
+export interface BlockedWriteScopeRecord {
+  readonly repoFullName: string;
+  readonly action: string;
+  readonly reason: string;
+  readonly credentialPointer: string;
+  readonly blockedAt: number;
 }
 
 export interface CredentialBindingRecord {
@@ -301,15 +327,9 @@ CREATE TABLE IF NOT EXISTS confirmations (
   pin_digest TEXT NOT NULL,
   scope_json TEXT NOT NULL,
   acting_principal TEXT NOT NULL,
-  status TEXT NOT NULL CHECK(status IN ('pending','consumed','invalidated','expired')),
+  status TEXT NOT NULL CHECK(status IN ('pending','consumed','invalidated')),
   created_at INTEGER NOT NULL,
   consumed_at INTEGER
-);
-CREATE TABLE IF NOT EXISTS local_acknowledgements (
-  id TEXT PRIMARY KEY,
-  cycle_id TEXT NOT NULL REFERENCES cycles(id),
-  result_digest TEXT NOT NULL,
-  created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS capability_probes (
   id TEXT PRIMARY KEY,
@@ -323,6 +343,15 @@ CREATE TABLE IF NOT EXISTS capability_probes (
   outcome TEXT NOT NULL,
   checked_at INTEGER NOT NULL,
   harness_version TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS capability_probes_profile_key
+  ON capability_probes(provider, api_family, endpoint, model, effort, adapter_contract_version);
+CREATE TABLE IF NOT EXISTS blocked_write_scopes (
+  repo_full_name TEXT PRIMARY KEY,
+  action TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  credential_pointer TEXT NOT NULL,
+  blocked_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS watches (
   id TEXT PRIMARY KEY,
@@ -404,7 +433,6 @@ const REQUIRED_TABLES = [
   "write_intents",
   "write_attempts",
   "confirmations",
-  "local_acknowledgements",
   "capability_probes",
   "watches",
   "watch_activations",
@@ -425,6 +453,47 @@ function defaultPidAlive(pid: number): boolean {
   }
 }
 
+function sqliteErrorCode(error: unknown): number | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const errcode = (error as { errcode?: unknown }).errcode;
+  return typeof errcode === "number" ? errcode : undefined;
+}
+
+function translateConstraintError(error: unknown, context: string): StoreError | undefined {
+  if (error instanceof StoreError) return error;
+  const errcode = sqliteErrorCode(error);
+  const message = error instanceof Error ? error.message : String(error);
+  if (errcode === 787 || /FOREIGN KEY constraint failed/i.test(message)) {
+    return new StoreError("store_not_found", `${context}: ${message}`);
+  }
+  if (
+    errcode === 19 ||
+    errcode === 1555 ||
+    errcode === 2067 ||
+    errcode === 1299 ||
+    /UNIQUE constraint failed|PRIMARY KEY constraint failed|CHECK constraint failed|NOT NULL constraint failed/i.test(
+      message,
+    )
+  ) {
+    return new StoreError("store_conflict", `${context}: ${message}`);
+  }
+  return undefined;
+}
+
+function runStoreWrite<T>(context: string, fn: () => T): T {
+  try {
+    return fn();
+  } catch (error) {
+    const translated = translateConstraintError(error, context);
+    throw translated ?? error;
+  }
+}
+
+function normalizeLimit(limit: number): number {
+  if (!Number.isFinite(limit) || limit <= 0) return 0;
+  return Math.floor(limit);
+}
+
 export class Store {
   private readonly db: DatabaseSync;
   private readonly now: () => number;
@@ -433,17 +502,32 @@ export class Store {
   private readonly workspaceId = "default";
   private fencingToken: number | undefined;
   private ownerToken: string | undefined;
+  private transactionDepth = 0;
 
   constructor(path: string, options: StoreOptions = {}) {
     this.db = new DatabaseSync(path);
+    this.db.exec("PRAGMA busy_timeout = 5000");
     this.now = options.now ?? Date.now;
     this.leaseStaleMs = options.leaseStaleMs ?? 30_000;
     this.isPidAlive = options.isPidAlive ?? defaultPidAlive;
-    this.db.exec("PRAGMA foreign_keys = ON");
-    this.openOrCreateSchema();
+    try {
+      this.db.exec("PRAGMA foreign_keys = ON");
+      this.openOrCreateSchema();
+    } catch (error) {
+      try {
+        this.db.close();
+      } catch {
+        // Preserve the schema error if closing the handle also fails.
+      }
+      throw error;
+    }
   }
 
+  private closed = false;
+
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.db.close();
   }
 
@@ -459,10 +543,12 @@ export class Store {
           "database has tables but no schema metadata; refusing partial store",
         );
       }
-      this.db.exec(SCHEMA_SQL);
-      this.db
-        .prepare("INSERT INTO meta (key, value) VALUES (?, ?)")
-        .run("schema_version", String(STORE_SCHEMA_VERSION));
+      this.transaction(() => {
+        this.db.exec(SCHEMA_SQL);
+        this.db
+          .prepare("INSERT INTO meta (key, value) VALUES (?, ?)")
+          .run("schema_version", String(STORE_SCHEMA_VERSION));
+      });
       return;
     }
     const versionRow = this.db
@@ -479,10 +565,52 @@ export class Store {
         throw new StoreError("store_schema_partial", `missing required table ${required}`);
       }
     }
+    this.ensureAdditiveSchema();
+  }
+
+  private ensureAdditiveSchema(): void {
+    this.transaction(() => {
+      this.db.exec(
+        `CREATE TABLE IF NOT EXISTS blocked_write_scopes (
+          repo_full_name TEXT PRIMARY KEY,
+          action TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          credential_pointer TEXT NOT NULL,
+          blocked_at INTEGER NOT NULL
+        )`,
+      );
+      const index = this.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'capability_probes_profile_key'")
+        .get()
+      if (index === undefined) {
+        this.db
+          .prepare(
+            `DELETE FROM capability_probes
+             WHERE EXISTS (
+               SELECT 1 FROM capability_probes newer
+               WHERE newer.provider = capability_probes.provider
+                 AND newer.api_family = capability_probes.api_family
+                 AND newer.endpoint = capability_probes.endpoint
+                 AND newer.model = capability_probes.model
+                 AND newer.effort = capability_probes.effort
+                 AND newer.adapter_contract_version = capability_probes.adapter_contract_version
+                 AND (newer.checked_at > capability_probes.checked_at
+                   OR (newer.checked_at = capability_probes.checked_at AND newer.rowid > capability_probes.rowid))
+             )`,
+          )
+          .run();
+        this.db.exec(
+          `CREATE UNIQUE INDEX IF NOT EXISTS capability_probes_profile_key
+             ON capability_probes(provider, api_family, endpoint, model, effort, adapter_contract_version)`,
+        );
+      }
+    });
   }
 
   private requireLease(): number {
-    if (this.fencingToken === undefined || this.ownerToken === undefined) {
+    const fencingToken = this.fencingToken;
+    const ownerToken = this.ownerToken;
+    if (fencingToken === undefined || ownerToken === undefined) {
       throw new StoreError("owner_lease_lost", "store has no active owner lease in this process");
     }
     const row = this.db
@@ -492,55 +620,65 @@ export class Store {
       .get(this.workspaceId) as { owner_token?: string; fencing_token?: number } | undefined;
     if (
       row === undefined ||
-      row.owner_token !== this.ownerToken ||
-      row.fencing_token !== this.fencingToken
+      row.owner_token !== ownerToken ||
+      row.fencing_token !== fencingToken
     ) {
       throw new StoreError("owner_lease_lost", "owner lease is no longer held by this store");
     }
-    return this.fencingToken;
+    const result = runStoreWrite("owner lease heartbeat", () =>
+      this.db
+        .prepare("UPDATE owner_lease SET heartbeat_at = ? WHERE workspace_id = ? AND fencing_token = ?")
+        .run(this.now(), this.workspaceId, fencingToken),
+    );
+    if (Number(result.changes) !== 1) {
+      throw new StoreError("owner_lease_lost", "lease heartbeat failed");
+    }
+    return fencingToken;
   }
 
   acquireOwnerLease(ownerToken: string, ownerPid: number): OwnerLease {
     const now = this.now();
-    this.transaction(() => {
-      const existing = this.db
-        .prepare(
-          "SELECT owner_token, owner_pid, fencing_token, acquired_at, heartbeat_at FROM owner_lease WHERE workspace_id = ?",
-        )
-        .get(this.workspaceId) as
-        | {
-            owner_token: string;
-            owner_pid: number;
-            fencing_token: number;
-            acquired_at: number;
-            heartbeat_at: number;
+    runStoreWrite(`owner lease ${ownerToken}`, () =>
+      this.transaction(() => {
+        const existing = this.db
+          .prepare(
+            "SELECT owner_token, owner_pid, fencing_token, acquired_at, heartbeat_at FROM owner_lease WHERE workspace_id = ?",
+          )
+          .get(this.workspaceId) as
+          | {
+              owner_token: string;
+              owner_pid: number;
+              fencing_token: number;
+              acquired_at: number;
+              heartbeat_at: number;
+            }
+          | undefined;
+        if (existing !== undefined) {
+          const sameProcess = existing.owner_token === ownerToken && existing.owner_pid === ownerPid;
+          const stale = now - existing.heartbeat_at > this.leaseStaleMs;
+          const alive = this.isPidAlive(existing.owner_pid);
+          if (!sameProcess && (alive || !stale)) {
+            throw new StoreError("owner_active", "another owner holds the workspace lease");
           }
-        | undefined;
-      if (existing !== undefined) {
-        const sameProcess = existing.owner_token === ownerToken && existing.owner_pid === ownerPid;
-        const stale = now - existing.heartbeat_at > this.leaseStaleMs;
-        const alive = this.isPidAlive(existing.owner_pid);
-        if (!sameProcess && (alive || !stale)) {
-          throw new StoreError("owner_active", "another owner holds the workspace lease");
+          const fencingToken = sameProcess ? existing.fencing_token : existing.fencing_token + 1;
+          this.db
+            .prepare(
+              "UPDATE owner_lease SET owner_token = ?, owner_pid = ?, fencing_token = ?, acquired_at = ?, heartbeat_at = ? WHERE workspace_id = ?",
+            )
+            .run(ownerToken, ownerPid, fencingToken, sameProcess ? existing.acquired_at : now, now, this.workspaceId);
+          this.fencingToken = fencingToken;
+          this.ownerToken = ownerToken;
+          return;
         }
-        const fencingToken = sameProcess ? existing.fencing_token : existing.fencing_token + 1;
         this.db
           .prepare(
-            "UPDATE owner_lease SET owner_token = ?, owner_pid = ?, fencing_token = ?, acquired_at = ?, heartbeat_at = ? WHERE workspace_id = ?",
+            "INSERT INTO owner_lease (workspace_id, owner_token, owner_pid, fencing_token, acquired_at, heartbeat_at) VALUES (?, ?, ?, ?, ?, ?)",
           )
-          .run(ownerToken, ownerPid, fencingToken, sameProcess ? existing.acquired_at : now, now, this.workspaceId);
-        this.fencingToken = fencingToken;
+          .run(this.workspaceId, ownerToken, ownerPid, 1, now, now);
+        this.fencingToken = 1;
         this.ownerToken = ownerToken;
-        return;
-      }
-      this.db
-        .prepare(
-          "INSERT INTO owner_lease (workspace_id, owner_token, owner_pid, fencing_token, acquired_at, heartbeat_at) VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .run(this.workspaceId, ownerToken, ownerPid, 1, now, now);
-      this.fencingToken = 1;
-      this.ownerToken = ownerToken;
-    });
+      }),
+    );
     const lease = this.getOwnerLease();
     if (lease === undefined) throw new StoreError("owner_lease_lost", "lease was not created");
     return lease;
@@ -565,25 +703,42 @@ export class Store {
 
   heartbeatOwnerLease(): void {
     this.requireLease();
-    const result = this.db
-      .prepare("UPDATE owner_lease SET heartbeat_at = ? WHERE workspace_id = ? AND fencing_token = ?")
-      .run(this.now(), this.workspaceId, this.fencingToken as number);
-    if (Number(result.changes) !== 1) {
-      throw new StoreError("owner_lease_lost", "lease heartbeat failed");
-    }
   }
 
   releaseOwnerLease(): void {
     this.requireLease();
-    this.db
-      .prepare("DELETE FROM owner_lease WHERE workspace_id = ? AND fencing_token = ?")
-      .run(this.workspaceId, this.fencingToken as number);
+    runStoreWrite("owner lease release", () =>
+      this.db
+        .prepare("DELETE FROM owner_lease WHERE workspace_id = ? AND fencing_token = ?")
+        .run(this.workspaceId, this.fencingToken as number),
+    );
     this.fencingToken = undefined;
     this.ownerToken = undefined;
   }
 
-  private transaction<T>(fn: () => T): T {
+  transaction<T>(fn: () => T): T {
+    if (this.transactionDepth > 0) {
+      const savepoint = `tc_sp_${this.transactionDepth}`;
+      this.db.exec(`SAVEPOINT ${savepoint}`);
+      this.transactionDepth += 1;
+      try {
+        const result = fn();
+        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        return result;
+      } catch (error) {
+        try {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+          this.db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        } catch {
+          // Outer rollback still discards partial inner work.
+        }
+        throw error;
+      } finally {
+        this.transactionDepth -= 1;
+      }
+    }
     this.db.exec("BEGIN IMMEDIATE");
+    this.transactionDepth = 1;
     try {
       const result = fn();
       this.db.exec("COMMIT");
@@ -595,39 +750,64 @@ export class Store {
         // Ignore rollback failure; surface original error.
       }
       throw error;
+    } finally {
+      this.transactionDepth = 0;
     }
   }
 
   createCycle(input: CreateCycleInput): CycleRecord {
     this.requireLease();
     const now = this.now();
-    this.db
-      .prepare(
-        `INSERT INTO cycles (id, repo_full_name, pr_number, head_sha, base_sha, comparison_fingerprint, profile_json, config_generation, execution_epoch, context_epoch, context_revision, status, verdict, pin_json, result_json, watch_id, activation_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        input.id,
-        input.repoFullName,
-        input.prNumber,
-        input.headSha,
-        input.baseSha,
-        input.comparisonFingerprint,
-        input.profileJson,
-        input.configGeneration,
-        input.executionEpoch,
-        input.contextEpoch,
-        input.contextRevision,
-        input.status,
-        input.verdict ?? null,
-        input.pinJson,
-        input.resultJson ?? null,
-        input.watchId ?? null,
-        input.activationId ?? null,
-        now,
-        now,
-      );
+    runStoreWrite(`cycle ${input.id}`, () =>
+      this.db
+        .prepare(
+          `INSERT INTO cycles (id, repo_full_name, pr_number, head_sha, base_sha, comparison_fingerprint, profile_json, config_generation, execution_epoch, context_epoch, context_revision, status, verdict, pin_json, result_json, watch_id, activation_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.id,
+          input.repoFullName,
+          input.prNumber,
+          input.headSha,
+          input.baseSha,
+          input.comparisonFingerprint,
+          input.profileJson,
+          input.configGeneration,
+          input.executionEpoch,
+          input.contextEpoch,
+          input.contextRevision,
+          input.status,
+          input.verdict ?? null,
+          input.pinJson,
+          input.resultJson ?? null,
+          input.watchId ?? null,
+          input.activationId ?? null,
+          now,
+          now,
+        ),
+    );
     return this.getCycle(input.id) as CycleRecord;
+  }
+
+  getFrozenCycleIdForActivationPr(
+    activationId: string,
+    repoFullName: string,
+    prNumber: number,
+    since: number,
+  ): string | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT id FROM cycles WHERE activation_id = ? AND repo_full_name = ? AND pr_number = ? AND status = 'frozen' AND created_at >= ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+      )
+      .get(activationId, repoFullName, prNumber, since) as { id?: string } | undefined;
+    return row?.id;
+  }
+
+  hasWriteIntentForCycle(cycleId: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 FROM write_intents WHERE cycle_id = ? LIMIT 1")
+      .get(cycleId);
+    return row !== undefined;
   }
 
   getCycle(id: string): CycleRecord | undefined {
@@ -660,9 +840,11 @@ export class Store {
 
   updateCycleResult(id: string, status: string, verdict: string | null, resultJson: string): CycleRecord {
     this.requireLease();
-    const result = this.db
-      .prepare("UPDATE cycles SET status = ?, verdict = ?, result_json = ?, updated_at = ? WHERE id = ?")
-      .run(status, verdict, resultJson, this.now(), id);
+    const result = runStoreWrite(`cycle ${id}`, () =>
+      this.db
+        .prepare("UPDATE cycles SET status = ?, verdict = ?, result_json = ?, updated_at = ? WHERE id = ?")
+        .run(status, verdict, resultJson, this.now(), id),
+    );
     if (Number(result.changes) !== 1) throw new StoreError("store_not_found", `cycle ${id}`);
     return this.getCycle(id) as CycleRecord;
   }
@@ -676,25 +858,23 @@ export class Store {
   ): ReviewerReportRecord {
     this.requireLease();
     const now = this.now();
-    try {
+    const id = runStoreWrite(`reviewer report cycle ${cycleId} slot ${slot}`, () => {
       const result = this.db
         .prepare(
           "INSERT INTO reviewer_reports (cycle_id, slot, status, report_json, usage_json, created_at) VALUES (?, ?, ?, ?, ?, ?)",
         )
         .run(cycleId, slot, status, reportJson, usageJson, now);
-      const id = Number(result.lastInsertRowid);
-      return {
-        id,
-        cycleId,
-        slot,
-        status,
-        reportJson,
-        usageJson,
-        createdAt: now,
-      };
-    } catch (error) {
-      throw new StoreError("store_conflict", `reviewer report already exists for cycle ${cycleId} slot ${slot}: ${String(error)}`);
-    }
+      return Number(result.lastInsertRowid);
+    });
+    return {
+      id,
+      cycleId,
+      slot,
+      status,
+      reportJson,
+      usageJson,
+      createdAt: now,
+    };
   }
 
   replaceReviewerReport(
@@ -706,17 +886,18 @@ export class Store {
   ): ReviewerReportRecord {
     this.requireLease();
     const existing = this.db
-      .prepare("SELECT id FROM reviewer_reports WHERE cycle_id = ? AND slot = ?")
-      .get(cycleId, slot) as { id?: number } | undefined;
-    if (existing?.id === undefined) {
+      .prepare("SELECT id, created_at FROM reviewer_reports WHERE cycle_id = ? AND slot = ?")
+      .get(cycleId, slot) as { id?: number; created_at?: number } | undefined;
+    if (existing?.id === undefined || existing.created_at === undefined) {
       throw new StoreError("store_not_found", `reviewer report cycle ${cycleId} slot ${slot}`);
     }
-    const now = this.now();
-    this.db
-      .prepare(
-        "UPDATE reviewer_reports SET status = ?, report_json = ?, usage_json = ?, created_at = ? WHERE cycle_id = ? AND slot = ?",
-      )
-      .run(status, reportJson, usageJson, now, cycleId, slot);
+    runStoreWrite(`reviewer report cycle ${cycleId} slot ${slot}`, () =>
+      this.db
+        .prepare(
+          "UPDATE reviewer_reports SET status = ?, report_json = ?, usage_json = ? WHERE cycle_id = ? AND slot = ?",
+        )
+        .run(status, reportJson, usageJson, cycleId, slot),
+    );
     return {
       id: existing.id,
       cycleId,
@@ -724,7 +905,7 @@ export class Store {
       status,
       reportJson,
       usageJson,
-      createdAt: now,
+      createdAt: existing.created_at,
     };
   }
 
@@ -746,35 +927,33 @@ export class Store {
   createWriteIntent(input: CreateWriteIntentInput): WriteIntentRecord {
     this.requireLease();
     const now = this.now();
-    this.db
-      .prepare(
-        `INSERT INTO write_intents (id, cycle_id, kind, target_json, payload_json, body_digest, marker, mode, outcome, remote_id, authorising_origin_json, acting_principal, credential_pointer, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        input.id,
-        input.cycleId ?? null,
-        input.kind,
-        input.targetJson,
-        input.payloadJson,
-        input.bodyDigest,
-        input.marker,
-        input.mode,
-        input.mode === "dry_run" ? "dry_run_noop" : "not_dispatched",
-        input.authorisingOriginJson,
-        input.actingPrincipal,
-        input.credentialPointer,
-        now,
-        now,
-      );
+    runStoreWrite(`write intent ${input.id}`, () =>
+      this.db
+        .prepare(
+          `INSERT INTO write_intents (id, cycle_id, kind, target_json, payload_json, body_digest, marker, mode, outcome, remote_id, authorising_origin_json, acting_principal, credential_pointer, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.id,
+          input.cycleId ?? null,
+          input.kind,
+          input.targetJson,
+          input.payloadJson,
+          input.bodyDigest,
+          input.marker,
+          input.mode,
+          input.mode === "dry_run" ? "dry_run_noop" : "not_dispatched",
+          input.authorisingOriginJson,
+          input.actingPrincipal,
+          input.credentialPointer,
+          now,
+          now,
+        ),
+    );
     return this.getWriteIntent(input.id) as WriteIntentRecord;
   }
 
-  getWriteIntent(id: string): WriteIntentRecord | undefined {
-    const row = this.db.prepare("SELECT * FROM write_intents WHERE id = ?").get(id) as
-      | Record<string, unknown>
-      | undefined;
-    if (row === undefined) return undefined;
+  private writeIntentFromRow(row: Record<string, unknown>): WriteIntentRecord {
     return {
       id: row.id as string,
       cycleId: (row.cycle_id as string | null) ?? null,
@@ -794,6 +973,13 @@ export class Store {
     };
   }
 
+  getWriteIntent(id: string): WriteIntentRecord | undefined {
+    const row = this.db.prepare("SELECT * FROM write_intents WHERE id = ?").get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row === undefined ? undefined : this.writeIntentFromRow(row);
+  }
+
   updateWriteIntentOutcome(
     id: string,
     outcome: WriteIntentOutcome,
@@ -805,9 +991,11 @@ export class Store {
     if (existing.mode === "dry_run" && outcome !== "dry_run_noop" && outcome !== "failed") {
       throw new StoreError("store_conflict", "dry-run write intent cannot transition to a live outcome");
     }
-    const result = this.db
-      .prepare("UPDATE write_intents SET outcome = ?, remote_id = COALESCE(?, remote_id), updated_at = ? WHERE id = ?")
-      .run(outcome, remoteId ?? null, this.now(), id);
+    const result = runStoreWrite(`write intent ${id}`, () =>
+      this.db
+        .prepare("UPDATE write_intents SET outcome = ?, remote_id = COALESCE(?, remote_id), updated_at = ? WHERE id = ?")
+        .run(outcome, remoteId ?? null, this.now(), id),
+    );
     if (Number(result.changes) !== 1) throw new StoreError("store_not_found", `write intent ${id}`);
     return this.getWriteIntent(id) as WriteIntentRecord;
   }
@@ -819,46 +1007,91 @@ export class Store {
     safeDetailJson: string,
   ): void {
     this.requireLease();
-    this.db
-      .prepare(
-        "INSERT INTO write_attempts (intent_id, attempt_no, outcome, safe_detail_json, created_at) VALUES (?, ?, ?, ?, ?)",
-      )
-      .run(intentId, attemptNo, outcome, safeDetailJson, this.now());
+    runStoreWrite(`write attempt ${attemptNo} for intent ${intentId}`, () =>
+      this.db
+        .prepare(
+          "INSERT INTO write_attempts (intent_id, attempt_no, outcome, safe_detail_json, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .run(intentId, attemptNo, outcome, safeDetailJson, this.now()),
+    );
+  }
+
+  listWriteAttempts(intentId: string): readonly WriteAttemptRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM write_attempts WHERE intent_id = ? ORDER BY attempt_no")
+      .all(intentId) as ReadonlyArray<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: row.id as number,
+      intentId: row.intent_id as string,
+      attemptNo: row.attempt_no as number,
+      outcome: row.outcome as string,
+      safeDetailJson: row.safe_detail_json as string,
+      createdAt: row.created_at as number,
+    }));
   }
 
   listUnresolvedWriteIntents(): readonly WriteIntentRecord[] {
     const rows = this.db
-      .prepare("SELECT id FROM write_intents WHERE outcome IN ('not_dispatched','indeterminate') ORDER BY created_at")
-      .all() as unknown as ReadonlyArray<{ id: string }>;
-    return rows.map((row) => this.getWriteIntent(row.id) as WriteIntentRecord);
+      .prepare("SELECT * FROM write_intents WHERE outcome IN ('not_dispatched','indeterminate') ORDER BY created_at, rowid")
+      .all() as unknown as ReadonlyArray<Record<string, unknown>>;
+    return rows.map((row) => this.writeIntentFromRow(row));
+  }
+
+  countUnresolvedWriteIntents(): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS count FROM write_intents WHERE outcome IN ('not_dispatched','indeterminate')")
+      .get() as { count?: number } | undefined;
+    return Number(row?.count ?? 0);
+  }
+
+  listRecentUnresolvedWriteIntents(limit: number): readonly WriteIntentRecord[] {
+    const bounded = normalizeLimit(limit);
+    if (bounded === 0) return [];
+    const rows = this.db
+      .prepare(
+        "SELECT id FROM write_intents WHERE outcome IN ('not_dispatched','indeterminate') ORDER BY created_at DESC, rowid DESC LIMIT ?",
+      )
+      .all(bounded) as unknown as ReadonlyArray<{ id: string }>;
+    return rows.map((row) => this.getWriteIntent(row.id) as WriteIntentRecord).reverse();
   }
 
   listWriteIntents(): readonly WriteIntentRecord[] {
     const rows = this.db
-      .prepare("SELECT id FROM write_intents ORDER BY created_at")
-      .all() as unknown as ReadonlyArray<{ id: string }>;
-    return rows.map((row) => this.getWriteIntent(row.id) as WriteIntentRecord);
+      .prepare("SELECT * FROM write_intents ORDER BY created_at, rowid")
+      .all() as unknown as ReadonlyArray<Record<string, unknown>>;
+    return rows.map((row) => this.writeIntentFromRow(row));
+  }
+
+  listRecentWriteIntents(limit: number): readonly WriteIntentRecord[] {
+    const bounded = normalizeLimit(limit);
+    if (bounded === 0) return [];
+    const rows = this.db
+      .prepare("SELECT id FROM write_intents ORDER BY created_at DESC, rowid DESC LIMIT ?")
+      .all(bounded) as unknown as ReadonlyArray<{ id: string }>;
+    return rows.map((row) => this.getWriteIntent(row.id) as WriteIntentRecord).reverse();
   }
 
   createConfirmation(input: CreateConfirmationInput): ConfirmationRecord {
     this.requireLease();
     const now = this.now();
-    this.db
-      .prepare(
-        `INSERT INTO confirmations (id, kind, subject_json, version, payload_digest, pin_digest, scope_json, acting_principal, status, created_at, consumed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)`,
-      )
-      .run(
-        input.id,
-        input.kind,
-        input.subjectJson,
-        input.version,
-        input.payloadDigest,
-        input.pinDigest,
-        input.scopeJson,
-        input.actingPrincipal,
-        now,
-      );
+    runStoreWrite(`confirmation ${input.id}`, () =>
+      this.db
+        .prepare(
+          `INSERT INTO confirmations (id, kind, subject_json, version, payload_digest, pin_digest, scope_json, acting_principal, status, created_at, consumed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, NULL)`,
+        )
+        .run(
+          input.id,
+          input.kind,
+          input.subjectJson,
+          input.version,
+          input.payloadDigest,
+          input.pinDigest,
+          input.scopeJson,
+          input.actingPrincipal,
+          now,
+        ),
+    );
     return this.getConfirmation(input.id) as ConfirmationRecord;
   }
 
@@ -884,55 +1117,62 @@ export class Store {
 
   consumeConfirmation(id: string): boolean {
     this.requireLease();
-    const result = this.db
-      .prepare("UPDATE confirmations SET status = 'consumed', consumed_at = ? WHERE id = ? AND status = 'pending'")
-      .run(this.now(), id);
+    const result = runStoreWrite(`confirmation ${id}`, () =>
+      this.db
+        .prepare("UPDATE confirmations SET status = 'consumed', consumed_at = ? WHERE id = ? AND status = 'pending'")
+        .run(this.now(), id),
+    );
     return Number(result.changes) === 1;
   }
 
   invalidateConfirmation(id: string): boolean {
     this.requireLease();
-    const result = this.db
-      .prepare("UPDATE confirmations SET status = 'invalidated' WHERE id = ? AND status = 'pending'")
-      .run(id);
+    const result = runStoreWrite(`confirmation ${id}`, () =>
+      this.db
+        .prepare("UPDATE confirmations SET status = 'invalidated' WHERE id = ? AND status = 'pending'")
+        .run(id),
+    );
     return Number(result.changes) === 1;
   }
 
   invalidatePendingConfirmations(): number {
     this.requireLease();
-    const result = this.db
-      .prepare("UPDATE confirmations SET status = 'invalidated' WHERE status = 'pending'")
-      .run();
+    const result = runStoreWrite("confirmations", () =>
+      this.db
+        .prepare("UPDATE confirmations SET status = 'invalidated' WHERE status = 'pending'")
+        .run(),
+    );
     return Number(result.changes);
-  }
-
-  addLocalAcknowledgement(id: string, cycleId: string, resultDigest: string): void {
-    this.requireLease();
-    this.db
-      .prepare("INSERT INTO local_acknowledgements (id, cycle_id, result_digest, created_at) VALUES (?, ?, ?, ?)")
-      .run(id, cycleId, resultDigest, this.now());
   }
 
   recordCapabilityProbe(input: CapabilityProbeInput): void {
     this.requireLease();
-    this.db
-      .prepare(
-        `INSERT INTO capability_probes (id, provider, api_family, endpoint, model, effort, adapter_contract_version, capabilities_json, outcome, checked_at, harness_version)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        input.id,
-        input.provider,
-        input.apiFamily,
-        input.endpoint,
-        input.model,
-        input.effort,
-        input.adapterContractVersion,
-        input.capabilitiesJson,
-        input.outcome,
-        input.checkedAt,
-        input.harnessVersion,
-      );
+    runStoreWrite(`capability probe ${input.id}`, () =>
+      this.db
+        .prepare(
+          `INSERT INTO capability_probes (id, provider, api_family, endpoint, model, effort, adapter_contract_version, capabilities_json, outcome, checked_at, harness_version)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(provider, api_family, endpoint, model, effort, adapter_contract_version) DO UPDATE SET
+             id = excluded.id,
+             capabilities_json = excluded.capabilities_json,
+             outcome = excluded.outcome,
+             checked_at = excluded.checked_at,
+             harness_version = excluded.harness_version`,
+        )
+        .run(
+          input.id,
+          input.provider,
+          input.apiFamily,
+          input.endpoint,
+          input.model,
+          input.effort,
+          input.adapterContractVersion,
+          input.capabilitiesJson,
+          input.outcome,
+          input.checkedAt,
+          input.harnessVersion,
+        ),
+    );
   }
 
   getLatestCapabilityProbe(
@@ -947,7 +1187,7 @@ export class Store {
       .prepare(
         `SELECT * FROM capability_probes
          WHERE provider = ? AND api_family = ? AND endpoint = ? AND model = ? AND effort = ? AND adapter_contract_version = ?
-         ORDER BY checked_at DESC LIMIT 1`,
+         ORDER BY checked_at DESC, rowid DESC LIMIT 1`,
       )
       .get(provider, apiFamily, endpoint, model, effort, adapterContractVersion) as
       | Record<string, unknown>
@@ -979,21 +1219,23 @@ export class Store {
   }): WatchRecord {
     this.requireLease();
     const now = this.now();
-    this.db
-      .prepare(
-        "INSERT INTO watches (id, version, repos_json, predicate_json, permitted_actions_json, provenance_json, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      )
-      .run(
-        input.id,
-        input.version,
-        input.reposJson,
-        input.predicateJson,
-        input.permittedActionsJson,
-        input.provenanceJson,
-        input.state,
-        now,
-        now,
-      );
+    runStoreWrite(`watch ${input.id}`, () =>
+      this.db
+        .prepare(
+          "INSERT INTO watches (id, version, repos_json, predicate_json, permitted_actions_json, provenance_json, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          input.id,
+          input.version,
+          input.reposJson,
+          input.predicateJson,
+          input.permittedActionsJson,
+          input.provenanceJson,
+          input.state,
+          now,
+          now,
+        ),
+    );
     return this.getWatch(input.id) as WatchRecord;
   }
 
@@ -1017,15 +1259,17 @@ export class Store {
 
   updateWatchState(id: string, state: string): WatchRecord {
     this.requireLease();
-    const result = this.db
-      .prepare("UPDATE watches SET state = ?, updated_at = ? WHERE id = ?")
-      .run(state, this.now(), id);
+    const result = runStoreWrite(`watch ${id}`, () =>
+      this.db
+        .prepare("UPDATE watches SET state = ?, updated_at = ? WHERE id = ?")
+        .run(state, this.now(), id),
+    );
     if (Number(result.changes) !== 1) throw new StoreError("store_not_found", `watch ${id}`);
     return this.getWatch(id) as WatchRecord;
   }
 
   listWatches(): readonly WatchRecord[] {
-    const rows = this.db.prepare("SELECT * FROM watches ORDER BY created_at").all() as ReadonlyArray<
+    const rows = this.db.prepare("SELECT * FROM watches ORDER BY created_at, rowid").all() as ReadonlyArray<
       Record<string, unknown>
     >;
     return rows.map((row) => ({
@@ -1044,9 +1288,9 @@ export class Store {
   listActivations(watchId?: string): readonly WatchActivationRecord[] {
     const rows = (
       watchId === undefined
-        ? this.db.prepare("SELECT * FROM watch_activations ORDER BY started_at").all()
+        ? this.db.prepare("SELECT * FROM watch_activations ORDER BY started_at, rowid").all()
         : this.db
-            .prepare("SELECT * FROM watch_activations WHERE watch_id = ? ORDER BY started_at")
+            .prepare("SELECT * FROM watch_activations WHERE watch_id = ? ORDER BY started_at, rowid")
             .all(watchId)
     ) as ReadonlyArray<Record<string, unknown>>;
     return rows.map((row) => ({
@@ -1068,11 +1312,20 @@ export class Store {
     return this.listActivations().filter((activation) => activation.state === "active");
   }
 
-  listCyclesForPr(repoFullName: string, prNumber: number): readonly CycleRecord[] {
+  countActivations(): number {
+    const row = this.db.prepare("SELECT COUNT(*) AS count FROM watch_activations").get() as
+      | { count?: number }
+      | undefined;
+    return Number(row?.count ?? 0);
+  }
+
+  listRecentActivations(limit: number): readonly WatchActivationRecord[] {
+    const bounded = normalizeLimit(limit);
+    if (bounded === 0) return [];
     const rows = this.db
-      .prepare("SELECT id FROM cycles WHERE repo_full_name = ? AND pr_number = ? ORDER BY created_at")
-      .all(repoFullName, prNumber) as unknown as ReadonlyArray<{ id: string }>;
-    return rows.map((row) => this.getCycle(row.id) as CycleRecord);
+      .prepare("SELECT id FROM watch_activations ORDER BY started_at DESC, rowid DESC LIMIT ?")
+      .all(bounded) as unknown as ReadonlyArray<{ id: string }>;
+    return rows.map((row) => this.getWatchActivation(row.id) as WatchActivationRecord).reverse();
   }
 
   createWatchActivation(input: {
@@ -1086,21 +1339,23 @@ export class Store {
     readonly state: string;
   }): WatchActivationRecord {
     this.requireLease();
-    this.db
-      .prepare(
-        "INSERT INTO watch_activations (id, watch_id, watch_version, owner_session, config_generation, profile_json, frontier_json, state, started_at, stopped_at, stop_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
-      )
-      .run(
-        input.id,
-        input.watchId,
-        input.watchVersion,
-        input.ownerSession,
-        input.configGeneration,
-        input.profileJson,
-        input.frontierJson,
-        input.state,
-        this.now(),
-      );
+    runStoreWrite(`watch activation ${input.id}`, () =>
+      this.db
+        .prepare(
+          "INSERT INTO watch_activations (id, watch_id, watch_version, owner_session, config_generation, profile_json, frontier_json, state, started_at, stopped_at, stop_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)",
+        )
+        .run(
+          input.id,
+          input.watchId,
+          input.watchVersion,
+          input.ownerSession,
+          input.configGeneration,
+          input.profileJson,
+          input.frontierJson,
+          input.state,
+          this.now(),
+        ),
+    );
     return this.getWatchActivation(input.id) as WatchActivationRecord;
   }
 
@@ -1134,29 +1389,36 @@ export class Store {
     const existing = this.getWatchActivation(id);
     if (existing === undefined) throw new StoreError("store_not_found", `activation ${id}`);
     const stoppedAt = stopReason === undefined ? existing.stoppedAt : this.now();
-    const result = this.db
-      .prepare(
-        "UPDATE watch_activations SET state = ?, stopped_at = ?, stop_reason = ?, frontier_json = COALESCE(?, frontier_json) WHERE id = ?",
-      )
-      .run(state, stoppedAt, stopReason ?? existing.stopReason, frontierJson ?? null, id);
+    const result = runStoreWrite(`activation ${id}`, () =>
+      this.db
+        .prepare(
+          "UPDATE watch_activations SET state = ?, stopped_at = ?, stop_reason = ?, frontier_json = COALESCE(?, frontier_json) WHERE id = ?",
+        )
+        .run(state, stoppedAt, stopReason ?? existing.stopReason, frontierJson ?? null, id),
+    );
     if (Number(result.changes) !== 1) throw new StoreError("store_not_found", `activation ${id}`);
     return this.getWatchActivation(id) as WatchActivationRecord;
   }
 
-  markActiveActivationsInterrupted(): number {
+  markActiveActivationsInterrupted(stopReason = "restart"): number {
     this.requireLease();
-    const activeRows = this.db
-      .prepare("SELECT id, watch_id FROM watch_activations WHERE state = 'active'")
-      .all() as unknown as ReadonlyArray<{ id: string; watch_id: string }>;
-    for (const row of activeRows) {
-      this.db
-        .prepare("UPDATE watch_activations SET state = 'interrupted_pending_reconfirmation', stop_reason = 'restart' WHERE id = ?")
-        .run(row.id);
-      this.db
-        .prepare("UPDATE watches SET state = 'interrupted_pending_reconfirmation', updated_at = ? WHERE id = ? AND state = 'active'")
-        .run(this.now(), row.watch_id);
-    }
-    return activeRows.length;
+    return runStoreWrite("watch activations interrupt", () =>
+      this.transaction(() => {
+        const now = this.now();
+        const activeRows = this.db
+          .prepare("SELECT id, watch_id FROM watch_activations WHERE state = 'active'")
+          .all() as unknown as ReadonlyArray<{ id: string; watch_id: string }>;
+        for (const row of activeRows) {
+          this.db
+            .prepare("UPDATE watch_activations SET state = 'interrupted_pending_reconfirmation', stopped_at = ?, stop_reason = ? WHERE id = ?")
+            .run(now, stopReason, row.id);
+          this.db
+            .prepare("UPDATE watches SET state = 'interrupted_pending_reconfirmation', updated_at = ? WHERE id = ? AND state = 'active'")
+            .run(now, row.watch_id);
+        }
+        return activeRows.length;
+      }),
+    );
   }
 
   claimEvent(
@@ -1167,21 +1429,66 @@ export class Store {
     cycleId?: string,
   ): EventClaimResult {
     this.requireLease();
+    const inserted = runStoreWrite(`event claim ${activationId}/${eventId}`, () =>
+      this.db
+        .prepare(
+          "INSERT OR IGNORE INTO event_claims (activation_id, event_id, stream, cycle_id, outcome, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .run(activationId, eventId, stream, cycleId ?? null, outcome, this.now()),
+    );
+    if (Number(inserted.changes) === 1) return { claimed: true };
     const existing = this.db
       .prepare("SELECT outcome FROM event_claims WHERE activation_id = ? AND event_id = ?")
       .get(activationId, eventId) as { outcome?: string } | undefined;
-    if (existing !== undefined) {
-      return {
-        claimed: false,
-        ...(existing.outcome === undefined ? {} : { existingOutcome: existing.outcome }),
-      };
+    return existing === undefined
+      ? { claimed: false }
+      : {
+          claimed: false,
+          ...(existing.outcome === undefined ? {} : { existingOutcome: existing.outcome }),
+        };
+  }
+
+  deleteEventClaim(activationId: string, eventId: string): void {
+    this.requireLease();
+    runStoreWrite(`event claim ${activationId}/${eventId}`, () =>
+      this.db
+        .prepare("DELETE FROM event_claims WHERE activation_id = ? AND event_id = ?")
+        .run(activationId, eventId),
+    );
+  }
+
+  getEventClaim(activationId: string, eventId: string): EventClaimRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM event_claims WHERE activation_id = ? AND event_id = ?")
+      .get(activationId, eventId) as Record<string, unknown> | undefined;
+    if (row === undefined) return undefined;
+    return {
+      activationId: row.activation_id as string,
+      eventId: row.event_id as string,
+      stream: row.stream as string,
+      cycleId: (row.cycle_id as string | null) ?? null,
+      outcome: row.outcome as string,
+      createdAt: row.created_at as number,
+    };
+  }
+
+  updateEventClaimOutcome(
+    activationId: string,
+    eventId: string,
+    outcome: string,
+    cycleId?: string,
+  ): void {
+    this.requireLease();
+    const result = runStoreWrite(`event claim ${activationId}/${eventId}`, () =>
+      this.db
+        .prepare(
+          "UPDATE event_claims SET outcome = ?, cycle_id = COALESCE(?, cycle_id) WHERE activation_id = ? AND event_id = ?",
+        )
+        .run(outcome, cycleId ?? null, activationId, eventId),
+    );
+    if (Number(result.changes) !== 1) {
+      throw new StoreError("store_not_found", `event claim ${activationId}/${eventId}`);
     }
-    this.db
-      .prepare(
-        "INSERT INTO event_claims (activation_id, event_id, stream, cycle_id, outcome, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      )
-      .run(activationId, eventId, stream, cycleId ?? null, outcome, this.now());
-    return { claimed: true };
   }
 
   upsertPrWatermark(input: {
@@ -1197,28 +1504,30 @@ export class Store {
     readonly coverageBoundary: string;
   }): void {
     this.requireLease();
-    this.db
-      .prepare(
-        `INSERT INTO pr_watermarks (activation_id, repo_full_name, pr_number, stream, event_id, digest, value_json, validator_json, completeness, coverage_boundary, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(activation_id, repo_full_name, pr_number, stream) DO UPDATE SET
-           event_id = excluded.event_id, digest = excluded.digest, value_json = excluded.value_json,
-           validator_json = excluded.validator_json, completeness = excluded.completeness,
-           coverage_boundary = excluded.coverage_boundary, updated_at = excluded.updated_at`,
-      )
-      .run(
-        input.activationId,
-        input.repoFullName,
-        input.prNumber,
-        input.stream,
-        input.eventId,
-        input.digest,
-        input.valueJson,
-        input.validatorJson,
-        input.completeness,
-        input.coverageBoundary,
-        this.now(),
-      );
+    runStoreWrite(`pr watermark ${input.activationId}/${input.repoFullName}#${input.prNumber}/${input.stream}`, () =>
+      this.db
+        .prepare(
+          `INSERT INTO pr_watermarks (activation_id, repo_full_name, pr_number, stream, event_id, digest, value_json, validator_json, completeness, coverage_boundary, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(activation_id, repo_full_name, pr_number, stream) DO UPDATE SET
+             event_id = excluded.event_id, digest = excluded.digest, value_json = excluded.value_json,
+             validator_json = excluded.validator_json, completeness = excluded.completeness,
+             coverage_boundary = excluded.coverage_boundary, updated_at = excluded.updated_at`,
+        )
+        .run(
+          input.activationId,
+          input.repoFullName,
+          input.prNumber,
+          input.stream,
+          input.eventId,
+          input.digest,
+          input.valueJson,
+          input.validatorJson,
+          input.completeness,
+          input.coverageBoundary,
+          this.now(),
+        ),
+    );
   }
 
   getPrWatermark(
@@ -1236,12 +1545,14 @@ export class Store {
 
   upsertCredentialBinding(record: CredentialBindingRecord): void {
     this.requireLease();
-    this.db
-      .prepare(
-        `INSERT INTO credential_bindings (pointer_label, provider, principal, verified_at, state) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(pointer_label, provider) DO UPDATE SET principal = excluded.principal, verified_at = excluded.verified_at, state = excluded.state`,
-      )
-      .run(record.pointerLabel, record.provider, record.principal, record.verifiedAt, record.state);
+    runStoreWrite(`credential binding ${record.pointerLabel}/${record.provider}`, () =>
+      this.db
+        .prepare(
+          `INSERT INTO credential_bindings (pointer_label, provider, principal, verified_at, state) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(pointer_label, provider) DO UPDATE SET principal = excluded.principal, verified_at = excluded.verified_at, state = excluded.state`,
+        )
+        .run(record.pointerLabel, record.provider, record.principal, record.verifiedAt, record.state),
+    );
   }
 
   getCredentialBinding(pointerLabel: string, provider: string): CredentialBindingRecord | undefined {
@@ -1258,47 +1569,157 @@ export class Store {
     };
   }
 
+  migrateCredentialBindingLabel(oldLabel: string, newLabel: string, provider: string): void {
+    if (oldLabel === newLabel) return;
+    this.requireLease();
+    this.transaction(() => {
+      const oldRow = this.db
+        .prepare("SELECT * FROM credential_bindings WHERE pointer_label = ? AND provider = ?")
+        .get(oldLabel, provider) as Record<string, unknown> | undefined;
+      if (oldRow === undefined) return;
+      const existing = this.db
+        .prepare("SELECT 1 FROM credential_bindings WHERE pointer_label = ? AND provider = ?")
+        .get(newLabel, provider);
+      if (existing === undefined) {
+        runStoreWrite("credential binding migration", () =>
+          this.db
+            .prepare(
+              "INSERT INTO credential_bindings (pointer_label, provider, principal, verified_at, state) VALUES (?, ?, ?, ?, ?)",
+            )
+            .run(newLabel, provider, oldRow.principal as string, oldRow.verified_at as number, oldRow.state as string),
+        );
+      }
+      this.db
+        .prepare("DELETE FROM credential_bindings WHERE pointer_label = ? AND provider = ?")
+        .run(oldLabel, provider);
+    });
+  }
+
   setCredentialBindingState(pointerLabel: string, provider: string, state: string): void {
     this.requireLease();
-    this.db
-      .prepare("UPDATE credential_bindings SET state = ? WHERE pointer_label = ? AND provider = ?")
-      .run(state, pointerLabel, provider);
+    runStoreWrite(`credential binding ${pointerLabel}/${provider}`, () =>
+      this.db
+        .prepare("UPDATE credential_bindings SET state = ? WHERE pointer_label = ? AND provider = ?")
+        .run(state, pointerLabel, provider),
+    );
+  }
+
+  recordBlockedWriteScope(input: {
+    readonly repoFullName: string;
+    readonly action: string;
+    readonly reason: string;
+    readonly credentialPointer: string;
+  }): void {
+    this.requireLease();
+    runStoreWrite(`blocked write scope ${input.repoFullName}`, () =>
+      this.db
+        .prepare(
+          `INSERT INTO blocked_write_scopes (repo_full_name, action, reason, credential_pointer, blocked_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(repo_full_name) DO UPDATE SET
+             action = excluded.action,
+             reason = excluded.reason,
+             credential_pointer = excluded.credential_pointer,
+             blocked_at = excluded.blocked_at`,
+        )
+        .run(
+          input.repoFullName.toLowerCase(),
+          input.action,
+          input.reason,
+          input.credentialPointer,
+          this.now(),
+        ),
+    );
+  }
+
+  getBlockedWriteScope(repoFullName: string): BlockedWriteScopeRecord | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM blocked_write_scopes WHERE lower(repo_full_name) = ? ORDER BY blocked_at DESC, rowid DESC LIMIT 1",
+      )
+      .get(repoFullName.toLowerCase()) as Record<string, unknown> | undefined;
+    if (row === undefined) return undefined;
+    return {
+      repoFullName: row.repo_full_name as string,
+      action: row.action as string,
+      reason: row.reason as string,
+      credentialPointer: row.credential_pointer as string,
+      blockedAt: row.blocked_at as number,
+    };
+  }
+
+  listBlockedWriteScopes(): readonly BlockedWriteScopeRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM blocked_write_scopes ORDER BY blocked_at DESC, rowid DESC")
+      .all() as unknown as ReadonlyArray<Record<string, unknown>>;
+    return rows.map((row) => ({
+      repoFullName: row.repo_full_name as string,
+      action: row.action as string,
+      reason: row.reason as string,
+      credentialPointer: row.credential_pointer as string,
+      blockedAt: row.blocked_at as number,
+    }));
+  }
+
+  clearBlockedWriteScopes(): void {
+    this.requireLease();
+    runStoreWrite("clear blocked write scopes", () =>
+      this.db.prepare("DELETE FROM blocked_write_scopes").run(),
+    );
   }
 
   recordModelCall(input: ModelCallInput): string {
     this.requireLease();
     const id = input.id ?? randomUUID();
-    this.db
-      .prepare(
-        `INSERT INTO model_calls (id, cycle_id, reviewer_slot, profile_json, api_family, adapter_contract_version, execution_epoch, context_epoch, context_revision, attempt_no, outcome, usage_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        input.cycleId ?? null,
-        input.reviewerSlot ?? null,
-        input.profileJson,
-        input.apiFamily,
-        input.adapterContractVersion,
-        input.executionEpoch,
-        input.contextEpoch,
-        input.contextRevision,
-        input.attemptNo,
-        input.outcome,
-        input.usageJson,
-        this.now(),
-      );
+    runStoreWrite(`model call ${id}`, () =>
+      this.db
+        .prepare(
+          `INSERT INTO model_calls (id, cycle_id, reviewer_slot, profile_json, api_family, adapter_contract_version, execution_epoch, context_epoch, context_revision, attempt_no, outcome, usage_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          id,
+          input.cycleId ?? null,
+          input.reviewerSlot ?? null,
+          input.profileJson,
+          input.apiFamily,
+          input.adapterContractVersion,
+          input.executionEpoch,
+          input.contextEpoch,
+          input.contextRevision,
+          input.attemptNo,
+          input.outcome,
+          input.usageJson,
+          this.now(),
+        ),
+    );
     return id;
   }
 
   listModelCalls(cycleId?: string): readonly Record<string, unknown>[] {
     if (cycleId === undefined) {
-      return this.db.prepare("SELECT * FROM model_calls ORDER BY created_at").all() as ReadonlyArray<
+      return this.db.prepare("SELECT * FROM model_calls ORDER BY created_at, rowid").all() as ReadonlyArray<
         Record<string, unknown>
       >;
     }
     return this.db
-      .prepare("SELECT * FROM model_calls WHERE cycle_id = ? ORDER BY created_at")
+      .prepare("SELECT * FROM model_calls WHERE cycle_id = ? ORDER BY created_at, rowid")
       .all(cycleId) as ReadonlyArray<Record<string, unknown>>;
+  }
+
+  listRecentModelCalls(limit: number): readonly Record<string, unknown>[] {
+    const bounded = normalizeLimit(limit);
+    if (bounded === 0) return [];
+    const rows = this.db
+      .prepare("SELECT * FROM model_calls ORDER BY created_at DESC, rowid DESC LIMIT ?")
+      .all(bounded) as ReadonlyArray<Record<string, unknown>>;
+    return [...rows].reverse();
+  }
+
+  countModelCalls(): number {
+    const row = this.db.prepare("SELECT COUNT(*) AS count FROM model_calls").get() as
+      | { count?: number }
+      | undefined;
+    return Number(row?.count ?? 0);
   }
 }

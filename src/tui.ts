@@ -1,13 +1,144 @@
 import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
 import { stripVTControlCharacters } from "node:util";
-import type { App } from "./coordinator.ts";
+import { HARNESS_VERSION, type App } from "./coordinator.ts";
 import type { ActivityEvent, ReviewerPhase } from "./activity.ts";
+import { escapeMarkdown, sanitizeDisplayText } from "./findings.ts";
 import type { TokenUsage } from "./providers.ts";
 
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+function isWideCodePoint(codePoint: number): boolean {
+  return (
+    codePoint >= 0x1100 &&
+    (codePoint <= 0x115f ||
+      codePoint === 0x2329 ||
+      codePoint === 0x232a ||
+      (codePoint >= 0x2e80 && codePoint <= 0x303e) ||
+      (codePoint >= 0x3041 && codePoint <= 0x33ff) ||
+      (codePoint >= 0x3400 && codePoint <= 0x4dbf) ||
+      (codePoint >= 0x4e00 && codePoint <= 0x9fff) ||
+      (codePoint >= 0xa000 && codePoint <= 0xa4cf) ||
+      (codePoint >= 0xa960 && codePoint <= 0xa97f) ||
+      (codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
+      (codePoint >= 0xd7b0 && codePoint <= 0xd7ff) ||
+      (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+      (codePoint >= 0xfe10 && codePoint <= 0xfe19) ||
+      (codePoint >= 0xfe30 && codePoint <= 0xfe6f) ||
+      (codePoint >= 0xff00 && codePoint <= 0xff60) ||
+      (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
+      (codePoint >= 0x16fe0 && codePoint <= 0x16ff1) ||
+      (codePoint >= 0x17000 && codePoint <= 0x18d08) ||
+      (codePoint >= 0x1b000 && codePoint <= 0x1b2fb) ||
+      (codePoint >= 0x1f000 && codePoint <= 0x1f2ff) ||
+      (codePoint >= 0x1f300 && codePoint <= 0x1f64f) ||
+      (codePoint >= 0x1f680 && codePoint <= 0x1f6ff) ||
+      (codePoint >= 0x1f900 && codePoint <= 0x1f9ff) ||
+      (codePoint >= 0x1fa70 && codePoint <= 0x1faff) ||
+      (codePoint >= 0x20000 && codePoint <= 0x3fffd))
+  );
+}
+
+const markPattern = /^\p{M}$/u;
+const emojiPresentationPattern = /^\p{Emoji_Presentation}$/u;
+const extendedPictographicPattern = /^\p{Extended_Pictographic}$/u;
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function graphemes(text: string): string[] {
+  return Array.from(graphemeSegmenter.segment(text), (entry) => entry.segment);
+}
+
+function graphemeWidth(grapheme: string): number {
+  const codePoints = [...grapheme].map((char) => char.codePointAt(0) ?? 0);
+  if (codePoints.length === 0) return 0;
+  if (codePoints.every((codePoint) => codePoint < 0x20 || (codePoint >= 0x7f && codePoint < 0xa0))) {
+    return 0;
+  }
+  const base = codePoints[0] ?? 0;
+  if (base === 0) return 0;
+  const regionalIndicators = codePoints.filter(
+    (codePoint) => codePoint >= 0x1f1e6 && codePoint <= 0x1f1ff,
+  ).length;
+  if (regionalIndicators > 0) return Math.ceil(regionalIndicators / 2) * 2;
+  const hasJoiner = codePoints.includes(0x200d);
+  const hasEmojiPresentation =
+    codePoints.includes(0xfe0f) ||
+    codePoints.some((codePoint) =>
+      emojiPresentationPattern.test(String.fromCodePoint(codePoint)),
+    );
+  const hasPictographic = codePoints.some((codePoint) =>
+    extendedPictographicPattern.test(String.fromCodePoint(codePoint)),
+  );
+  if (hasJoiner || codePoints.includes(0x20e3)) return 2;
+  if (hasEmojiPresentation && hasPictographic) return 2;
+  if (
+    base === 0x200b ||
+    base === 0x200c ||
+    base === 0xfeff ||
+    (base >= 0xfe00 && base <= 0xfe0f) ||
+    (base >= 0x1f3fb && base <= 0x1f3ff)
+  ) {
+    return 0;
+  }
+  if (markPattern.test(String.fromCodePoint(base))) return 0;
+  if (emojiPresentationPattern.test(String.fromCodePoint(base))) return 2;
+  return isWideCodePoint(base) ? 2 : 1;
+}
+
 function visibleLength(text: string): number {
-  return stripVTControlCharacters(text).length;
+  let width = 0;
+  for (const grapheme of graphemes(stripVTControlCharacters(text))) {
+    width += graphemeWidth(grapheme);
+  }
+  return width;
+}
+
+function sanitizeSourceLine(line: string): string {
+  return stripVTControlCharacters(sanitizeDisplayText(line))
+    .replace(/[\t\f\v\u2028\u2029]/g, " ")
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
+}
+
+function unescapeMarkdown(text: string): string {
+  return text.replace(/\\([[\]\\])/g, "$1");
+}
+
+function matchMarkdownLink(
+  line: string,
+  start: number,
+): { readonly label: string; readonly url: string; readonly end: number } | undefined {
+  let index = start + 1;
+  let rawLabel = "";
+  while (index < line.length) {
+    const char = line[index] ?? "";
+    if (char === "\\") {
+      const next = line[index + 1];
+      if (next === undefined) return undefined;
+      rawLabel += char + next;
+      index += 2;
+      continue;
+    }
+    if (char === "]") break;
+    rawLabel += char;
+    index += 1;
+  }
+  if (rawLabel.length === 0 || line[index] !== "]" || line[index + 1] !== "(") {
+    return undefined;
+  }
+  const urlStart = index + 2;
+  const close = line.indexOf(")", urlStart);
+  if (close < 0) return undefined;
+  const url = line.slice(urlStart, close);
+  if (!/^https?:\/\/[^)]+$/.test(url)) return undefined;
+  return { label: unescapeMarkdown(rawLabel), url, end: close + 1 };
+}
+
+function oneLine(value: string): string {
+  return sanitizeDisplayText(value)
+    .replace(/\r\n?/g, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 const COLORS = {
   reset: "\x1b[0m",
@@ -45,7 +176,7 @@ interface ActiveReview {
   readonly prNumber: number;
   readonly total: number;
   readonly startedAt: number;
-  stage: "evidence" | "reviewers" | "synthesis" | "satisfaction" | "final";
+  stage: "evidence" | "reviewers" | "synthesis" | "satisfaction" | "final" | "failed" | "unconverged";
   satisfactionStartedAt?: number;
   readonly lanes: Map<number, ActiveLane>;
   synthesis?: {
@@ -55,8 +186,9 @@ interface ActiveReview {
   };
 }
 
-function formatDuration(ms: number): string {
-  if (ms < 1000) return `${Math.max(0, Math.round(ms))}ms`;
+export function formatDuration(ms: number): string {
+  const rounded = Math.max(0, Math.round(ms));
+  if (rounded < 1000) return `${rounded}ms`;
   const totalSeconds = Math.round(ms / 1000);
   if (totalSeconds < 60) return `${(ms / 1000).toFixed(1)}s`;
   const minutes = Math.floor(totalSeconds / 60);
@@ -80,6 +212,7 @@ function formatUsage(usage: TokenUsage | undefined): string | undefined {
   if (usage.reasoning !== null && usage.reasoning > 0) {
     parts.push(`reasoning tokens ${formatCount(usage.reasoning)}`);
   }
+  if (parts.length === 0 && usage.total !== null) parts.push(`total ${formatCount(usage.total)}`);
   if (parts.length === 0) return "tokens partial";
   return `${usage.source === "partial" ? "partial tokens " : "tokens "}${parts.join(" / ")}`;
 }
@@ -111,6 +244,10 @@ function nextHyperlinkUrl(text: string, current: string | undefined): string | u
   return active;
 }
 
+function linkOpen(url: string): string {
+  return `${COLORS.underlineBlue}\x1b]8;;${url}\x07`;
+}
+
 function splitLongToken(
   token: string,
   width: number,
@@ -120,7 +257,7 @@ function splitLongToken(
   const chunks: string[] = [];
   let active = initialUrl;
   let current =
-    initialUrl === undefined || token.startsWith("\x1b]8;;") ? "" : `\x1b]8;;${initialUrl}\x07`;
+    initialUrl === undefined || token.startsWith("\x1b]8;;") ? "" : linkOpen(initialUrl);
   let visible = 0;
   let index = 0;
   while (index < token.length) {
@@ -138,18 +275,33 @@ function splitLongToken(
       index += sequence.length;
       continue;
     }
-    const char = String.fromCodePoint(token.codePointAt(index) ?? 32);
-    index += char.length;
-    if (visible >= width) {
-      chunks.push(active === undefined ? current : `${current}\x1b]8;;\x07`);
-      current = active === undefined ? "" : `\x1b]8;;${active}\x07`;
-      visible = 0;
+    const nextEscape = token.indexOf("\x1b", index);
+    const plainEnd = nextEscape < 0 ? token.length : nextEscape;
+    if (plainEnd === index) {
+      current += token[index] ?? "";
+      index += 1;
+      continue;
     }
-    current += char;
-    visible += 1;
+    for (const grapheme of graphemes(token.slice(index, plainEnd))) {
+      const widthValue = graphemeWidth(grapheme);
+      if (visible > 0 && visible + widthValue > width) {
+        chunks.push(active === undefined ? current : `${current}\x1b]8;;\x07`);
+        current = active === undefined ? "" : linkOpen(active);
+        visible = 0;
+      }
+      current += grapheme;
+      visible += widthValue;
+    }
+    index = plainEnd;
   }
   if (current.length > 0) chunks.push(current);
   return { chunks, activeUrl: active };
+}
+
+function prefixWithinWidth(prefix: string, width: number): string {
+  const maxPrefixWidth = Math.max(0, width - 2);
+  if (visibleLength(prefix) <= maxPrefixWidth) return prefix;
+  return " ".repeat(maxPrefixWidth);
 }
 
 function wrapLine(line: string, width: number): string[] {
@@ -162,42 +314,69 @@ function wrapLine(line: string, width: number): string[] {
   const words = content.split(/\s+/).filter(Boolean);
   const lines: string[] = [];
   let current = "";
-  let prefix = indent;
+  let hasCurrent = false;
+  let prefix = prefixWithinWidth(indent, width);
   let activeUrl: string | undefined;
   const closeActive = (): string => (activeUrl === undefined ? "" : "\x1b]8;;\x07");
-  const openActive = (): string => (activeUrl === undefined ? "" : `\x1b]8;;${activeUrl}\x07`);
+  const openActive = (): string => (activeUrl === undefined ? "" : linkOpen(activeUrl));
+  const flushCurrent = (): void => {
+    lines.push(`${prefix}${current}${closeActive()}`);
+    prefix = prefixWithinWidth(continuationIndent, width);
+    current = "";
+    hasCurrent = false;
+  };
   for (const word of words) {
-    const available = Math.max(20, width - visibleLength(prefix));
+    const available = Math.max(1, width - visibleLength(prefix));
     if (visibleLength(word) > available) {
-      if (visibleLength(current) > 0) {
-        lines.push(`${prefix}${current}${closeActive()}`);
-        prefix = continuationIndent;
-        current = "";
+      if (hasCurrent && visibleLength(current) > 0) {
+        flushCurrent();
       }
-      const split = splitLongToken(word, available, activeUrl);
+      const token = hasCurrent ? `${current}${word}` : word;
+      hasCurrent = false;
+      current = "";
+      const splitAvailable = Math.max(1, width - visibleLength(prefix));
+      const split = splitLongToken(token, splitAvailable, activeUrl);
       for (let index = 0; index < split.chunks.length; index += 1) {
         const chunk = split.chunks[index] ?? "";
         if (index < split.chunks.length - 1) lines.push(`${prefix}${chunk}`);
-        else current = chunk;
+        else {
+          current = chunk;
+          hasCurrent = true;
+        }
       }
       activeUrl = split.activeUrl;
       continue;
     }
     const nextActive = nextHyperlinkUrl(word, activeUrl);
-    if (visibleLength(current) === 0) {
+    if (!hasCurrent) {
       current = word;
       activeUrl = nextActive;
+      hasCurrent = true;
     } else if (visibleLength(current) + 1 + visibleLength(word) <= available) {
       current += ` ${word}`;
       activeUrl = nextActive;
     } else {
-      lines.push(`${prefix}${current}${closeActive()}`);
-      prefix = continuationIndent;
-      current = `${openActive()}${word}`;
-      activeUrl = nextActive;
+      flushCurrent();
+      const continuationAvailable = Math.max(1, width - visibleLength(prefix));
+      if (visibleLength(word) > continuationAvailable) {
+        const split = splitLongToken(word, continuationAvailable, activeUrl);
+        for (let index = 0; index < split.chunks.length; index += 1) {
+          const chunk = split.chunks[index] ?? "";
+          if (index < split.chunks.length - 1) lines.push(`${prefix}${chunk}`);
+          else {
+            current = chunk;
+            hasCurrent = true;
+          }
+        }
+        activeUrl = split.activeUrl;
+      } else {
+        current = `${openActive()}${word}`;
+        activeUrl = nextActive;
+        hasCurrent = true;
+      }
     }
   }
-  if (visibleLength(current) > 0) lines.push(`${prefix}${current}${closeActive()}`);
+  if (hasCurrent && visibleLength(current) > 0) lines.push(`${prefix}${current}${closeActive()}`);
   return lines;
 }
 
@@ -205,7 +384,6 @@ class TuiRenderer {
   private readonly output: NodeJS.WriteStream;
   private readonly interactive: boolean;
   private readonly useColor: boolean;
-  private readonly width: number;
   private statusProvider?: () => readonly string[];
   private lastStatusLines = 0;
   private timer: NodeJS.Timeout | undefined;
@@ -215,7 +393,10 @@ class TuiRenderer {
     this.output = output;
     this.interactive = interactive;
     this.useColor = color;
-    this.width = Math.max(40, (output.columns ?? 120) - 2);
+  }
+
+  private get width(): number {
+    return Math.max(1, (this.output.columns ?? 120) - 2);
   }
 
   private paint(code: keyof typeof COLORS, text: string): string {
@@ -256,17 +437,42 @@ class TuiRenderer {
   }
 
   private renderMarkdownLinks(line: string, style?: keyof typeof COLORS): string {
-    return line.replace(
-      /\[((?:\\.|[^\]\\])+)\]\((https?:\/\/[^)]+)\)/g,
-      (_match, rawLabel: string, url: string) => {
-        const label = rawLabel.replace(/\\([[\]\\])/g, "$1");
-        if (this.interactive && this.useColor) {
-          const restore = style === undefined ? COLORS.reset : `${COLORS.reset}${COLORS[style]}`;
-          return `${COLORS.underlineBlue}\x1b]8;;${url}\x07${label}\x1b]8;;\x07${restore}`;
+    const parts: string[] = [];
+    let plain = "";
+    const flushPlain = (): void => {
+      if (plain.length === 0) return;
+      parts.push(unescapeMarkdown(plain));
+      plain = "";
+    };
+    let index = 0;
+    while (index < line.length) {
+      const char = line[index] ?? "";
+      if (char === "\\" && index + 1 < line.length) {
+        plain += char + (line[index + 1] ?? "");
+        index += 2;
+        continue;
+      }
+      if (char === "[") {
+        const link = matchMarkdownLink(line, index);
+        if (link !== undefined) {
+          flushPlain();
+          if (this.interactive && this.useColor) {
+            const restore = style === undefined ? COLORS.reset : `${COLORS.reset}${COLORS[style]}`;
+            parts.push(
+              `${COLORS.underlineBlue}\x1b]8;;${link.url}\x07${link.label}\x1b]8;;\x07${restore}`,
+            );
+          } else {
+            parts.push(`${link.label} (${link.url})`);
+          }
+          index = link.end;
+          continue;
         }
-        return `${label} (${url})`;
-      },
-    );
+      }
+      plain += char;
+      index += 1;
+    }
+    flushPlain();
+    return parts.join("");
   }
 
   writeFormatted(
@@ -280,7 +486,7 @@ class TuiRenderer {
       outputLines.push(...wrapLine(rendered, this.width).map((line) => this.paint(style, line)));
     };
     for (const rawSourceLine of text.replace(/\r\n/g, "\n").split("\n")) {
-      const sourceLine = stripVTControlCharacters(rawSourceLine);
+      const sourceLine = sanitizeSourceLine(rawSourceLine);
       const trimmedRaw = sourceLine.trim();
       if (trimmedRaw.length === 0) {
         outputLines.push("");
@@ -337,16 +543,17 @@ class TuiRenderer {
   printCoordinator(label: string, text: string, variant: "block" | "line" | "note"): void {
     this.clearStatus();
     if (variant === "note") {
-      const note = text.length > 0 ? `${text.charAt(0).toLowerCase()}${text.slice(1)}` : text;
+      const cleaned = oneLine(text);
+      const note = cleaned.length > 0 ? `${cleaned.charAt(0).toLowerCase()}${cleaned.slice(1)}` : cleaned;
       this.output.write(`${this.paint("coordinator", `Coordinator · ${note}`)}\n`);
       this.refresh();
       return;
     }
     if (variant === "block") {
       const rule = this.paint("coordinator", "─".repeat(this.width));
-      this.output.write(`\n${rule}\n${this.paint("boldCoordinator", label)}\n${rule}\n\n`);
+      this.output.write(`\n${rule}\n${this.paint("boldCoordinator", oneLine(label))}\n${rule}\n\n`);
     } else {
-      this.output.write(`\n${this.paint("boldCoordinator", label)}\n`);
+      this.output.write(`\n${this.paint("boldCoordinator", oneLine(label))}\n`);
     }
     this.writeFormatted(text, "coordinator");
   }
@@ -355,11 +562,11 @@ class TuiRenderer {
     const status = app.status();
     const mode = status.dryRun ? "DRY-RUN" : "LIVE";
     const lines = [
-      this.paint("bold", "Talking Cricket 0.1.0"),
+      this.paint("bold", `Talking Cricket ${HARNESS_VERSION}`),
       this.paint("dim", "─".repeat(Math.min(this.width, 56))),
-      `${this.paint("cyan", "Model")}  ${status.modelProfile.provider}/${status.modelProfile.model}`,
+      `${this.paint("cyan", "Model")}  ${oneLine(status.modelProfile.provider)}/${oneLine(status.modelProfile.model)}`,
       `${this.paint("cyan", "Mode")}   ${mode} · config generation ${status.configGeneration}`,
-      ...(status.logPath === undefined ? [] : [`${this.paint("cyan", "Logs")}   ${status.logPath}`]),
+      ...(status.logPath === undefined ? [] : [`${this.paint("cyan", "Logs")}   ${oneLine(status.logPath)}`]),
       "",
       this.paint("dim", 'Talk naturally. Type exit or quit to leave; Ctrl+C also exits.'),
     ];
@@ -368,6 +575,11 @@ class TuiRenderer {
 
   promptText(): string {
     return this.paint("cyan", "❯ ");
+  }
+
+  clearPromptLine(): void {
+    if (!this.interactive) return;
+    this.output.write("\r\x1b[2K");
   }
 
   dispose(): void {
@@ -379,7 +591,7 @@ class TuiRenderer {
   }
 }
 
-export async function runTui(app: App, options: TuiOptions = {}): Promise<void> {
+export async function runTui(app: App, options: TuiOptions = {}): Promise<number> {
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stdout;
   const interactive = Boolean(input.isTTY && output.isTTY);
@@ -393,6 +605,11 @@ export async function runTui(app: App, options: TuiOptions = {}): Promise<void> 
   let busyText = "Coordinator is thinking…";
   let exiting = false;
   let inputClosed = false;
+  let exitCode = 0;
+  let resolveInterrupt: (code: number) => void = () => {};
+  const interruptPromise = new Promise<number>((resolve) => {
+    resolveInterrupt = resolve;
+  });
 
   const statusLines = (): readonly string[] => {
     if (activeReview !== undefined) {
@@ -400,7 +617,7 @@ export async function runTui(app: App, options: TuiOptions = {}): Promise<void> 
       const reviewElapsed = formatDuration(Date.now() - activeReview.startedAt);
       if (activeReview.stage === "evidence") {
         lines.push(
-          `${renderer.spinner()} Fetching PR evidence for ${activeReview.repoFullName}#${activeReview.prNumber} · ${reviewElapsed}`,
+          `${renderer.spinner()} Fetching PR evidence for ${oneLine(activeReview.repoFullName)}#${activeReview.prNumber} · ${reviewElapsed}`,
         );
         return lines;
       }
@@ -439,6 +656,12 @@ export async function runTui(app: App, options: TuiOptions = {}): Promise<void> 
         );
         return lines;
       }
+      if (activeReview.stage === "failed" || activeReview.stage === "unconverged") {
+        lines.push(
+          `${renderer.spinner()} Review ${activeReview.stage === "failed" ? "failed" : "did not converge"} · ${formatDuration(Date.now() - activeReview.startedAt)}`,
+        );
+        return lines;
+      }
       lines.push(`${renderer.spinner()} Preparing review response…`);
       return lines;
     }
@@ -461,7 +684,9 @@ export async function runTui(app: App, options: TuiOptions = {}): Promise<void> 
           lanes: new Map(),
         };
         renderer.writeFormatted(
-          `Reviewing ${event.repoFullName}#${event.prNumber} · ${event.reviewerCount} reviewer${event.reviewerCount === 1 ? "" : "s"} · ${event.profile.provider}/${event.profile.model}`,
+          escapeMarkdown(
+            `Reviewing ${oneLine(event.repoFullName)}#${event.prNumber} · ${event.reviewerCount} reviewer${event.reviewerCount === 1 ? "" : "s"} · ${oneLine(event.profile.provider)}/${oneLine(event.profile.model)}`,
+          ),
           "cyan",
         );
         break;
@@ -472,10 +697,13 @@ export async function runTui(app: App, options: TuiOptions = {}): Promise<void> 
         const shownFiles =
           event.fileNames.length === 0
             ? ""
-            : ` (${event.fileNames.slice(0, 2).join(", ")}${event.fileNames.length > 2 ? `, +${event.fileNames.length - 2} more` : ""})`;
-        const shortTitle = event.title.length > 64 ? `${event.title.slice(0, 61)}…` : event.title;
+            : ` (${event.fileNames.slice(0, 2).map(oneLine).join(", ")}${event.fileNames.length > 2 ? `, +${event.fileNames.length - 2} more` : ""})`;
+        const cleanTitle = oneLine(event.title);
+        const shortTitle = cleanTitle.length > 64 ? `${cleanTitle.slice(0, 61)}…` : cleanTitle;
         renderer.writeFormatted(
-          `Evidence ${shortTitle ? `“${shortTitle}” · ` : ""}${event.files} file${event.files === 1 ? "" : "s"}${shownFiles} · ${event.issueComments + event.reviewComments} comment${event.issueComments + event.reviewComments === 1 ? "" : "s"} · ${event.reviews} review${event.reviews === 1 ? "" : "s"}${completeness}`,
+          escapeMarkdown(
+            `Evidence ${shortTitle ? `“${shortTitle}” · ` : ""}${event.files} file${event.files === 1 ? "" : "s"}${shownFiles} · ${event.issueComments + event.reviewComments} comment${event.issueComments + event.reviewComments === 1 ? "" : "s"} · ${event.reviews} review${event.reviews === 1 ? "" : "s"}${completeness}`,
+          ),
         );
         break;
       }
@@ -522,12 +750,12 @@ export async function runTui(app: App, options: TuiOptions = {}): Promise<void> 
         } else if (event.status === "invalid") {
           details.push("invalid report");
         } else {
-          details.push(`failed (${event.errorKind})`);
+          details.push(`failed (${oneLine(event.errorKind)})`);
         }
         const usage = formatUsage(event.usage);
         if (usage !== undefined) details.push(usage);
         renderer.writeFormatted(
-          `${details.join(" · ")}${elapsed}`,
+          escapeMarkdown(`${details.join(" · ")}${elapsed}`),
           event.status === "accepted" ? "green" : event.status === "invalid" ? "yellow" : "red",
         );
         renderer.refresh();
@@ -543,7 +771,9 @@ export async function runTui(app: App, options: TuiOptions = {}): Promise<void> 
           };
         }
         renderer.writeFormatted(
-          `Consolidating ${event.reportCount} reviewer report${event.reportCount === 1 ? "" : "s"}${event.round !== undefined ? ` (round ${event.round})` : ""}…`,
+          escapeMarkdown(
+            `Consolidating ${event.reportCount} reviewer report${event.reportCount === 1 ? "" : "s"}${event.round !== undefined ? ` (round ${event.round})` : ""}…`,
+          ),
         );
         break;
       }
@@ -578,7 +808,7 @@ export async function runTui(app: App, options: TuiOptions = {}): Promise<void> 
       case "review.followup_requested": {
         renderer.printCoordinator(
           `Coordinator · follow-up round ${event.round}`,
-          `Requesting revisions from reviewer${event.slots.length === 1 ? "" : "s"}: ${event.slots.join(", ")}\n${event.feedback}`,
+          `Requesting revisions from reviewer${event.slots.length === 1 ? "" : "s"}: ${event.slots.join(", ")}\n${escapeMarkdown(oneLine(event.feedback))}`,
           "line",
         );
         break;
@@ -588,17 +818,33 @@ export async function runTui(app: App, options: TuiOptions = {}): Promise<void> 
         renderer.refresh();
         break;
       }
-      case "review.unconverged":
+      case "review.unconverged": {
+        if (activeReview !== undefined) activeReview.stage = "unconverged";
+        renderer.refresh();
+        break;
+      }
       case "review.failed": {
+        if (activeReview !== undefined) activeReview.stage = "failed";
         renderer.refresh();
         break;
       }
     }
   });
 
+  const readlineOutput = new PassThrough();
+  (readlineOutput as unknown as { isTTY: boolean }).isTTY = interactive;
+  Object.defineProperty(readlineOutput, "columns", { get: () => output.columns });
+  Object.defineProperty(readlineOutput, "rows", { get: () => output.rows });
+  readlineOutput.setEncoding("utf8");
+  let readlineOutputMuted = false;
+  let bufferedReadlineOutput = "";
+  readlineOutput.on("data", (chunk: string) => {
+    if (readlineOutputMuted) bufferedReadlineOutput += chunk;
+    else output.write(chunk);
+  });
   const rl = createInterface({
     input,
-    output,
+    output: readlineOutput as unknown as NodeJS.WriteStream,
     terminal: interactive,
     historySize: 100,
   });
@@ -610,55 +856,86 @@ export async function runTui(app: App, options: TuiOptions = {}): Promise<void> 
   };
 
   const processLine = async (text: string): Promise<void> => {
-    if (!inputClosed) rl.pause();
+    readlineOutputMuted = true;
+    renderer.clearPromptLine();
     busy = true;
     busyText = "Coordinator is reading your request…";
     renderer.refresh();
     try {
       const reply = await conversation.handleMessage(text);
+      if (exiting) return;
       busy = false;
       activeReview = undefined;
       renderer.refresh();
       renderer.printCoordinator("Coordinator", reply, "block");
     } catch (error) {
+      if (exiting) return;
       busy = false;
       activeReview = undefined;
       renderer.refresh();
-      const message = error instanceof Error ? error.message : String(error);
-      renderer.writeFormatted(`Request failed: ${message}`, "red");
+      const message = oneLine(error instanceof Error ? error.message : String(error));
+      renderer.writeFormatted(`Request failed: ${escapeMarkdown(message)}`, "red");
     } finally {
+      readlineOutputMuted = false;
       if (!exiting && !inputClosed) {
-        rl.resume();
+        if (bufferedReadlineOutput.length > 0) {
+          const buffered = bufferedReadlineOutput;
+          bufferedReadlineOutput = "";
+          output.write(buffered);
+        }
         showPrompt();
+      } else {
+        bufferedReadlineOutput = "";
       }
     }
+  };
+
+  const interrupt = (): void => {
+    if (exiting) return;
+    exiting = true;
+    exitCode = 130;
+    rl.close();
+    resolveInterrupt(130);
   };
 
   rl.on("close", () => {
     inputClosed = true;
   });
-  rl.on("SIGINT", () => {
-    exiting = true;
-    rl.close();
-  });
+  rl.on("SIGINT", interrupt);
+  process.on("SIGINT", interrupt);
 
   showPrompt();
   try {
-    for await (const line of rl) {
-      const text = line.trim();
-      if (text.length === 0) {
-        showPrompt();
-        continue;
+    const loop = (async (): Promise<number> => {
+      for await (const line of rl) {
+        const text = line.trim();
+        if (text.length === 0) {
+          showPrompt();
+          continue;
+        }
+        if (text === "exit" || text === "quit") {
+          exiting = true;
+          rl.close();
+          break;
+        }
+        await processLine(text);
+        if (exiting) break;
       }
-      if (text === "exit" || text === "quit") {
-        exiting = true;
-        rl.close();
-        break;
-      }
-      await processLine(text);
-    }
+      return exitCode;
+    })();
+    return await Promise.race([loop, interruptPromise]);
   } finally {
-    unsubscribe();
-    renderer.dispose();
+    process.off("SIGINT", interrupt);
+    try {
+      if (typeof conversation.close === "function") conversation.close();
+    } catch {
+      // Shutdown is best-effort: cleanup and the exit code must still complete.
+    } finally {
+      try {
+        unsubscribe();
+      } finally {
+        renderer.dispose();
+      }
+    }
   }
 }

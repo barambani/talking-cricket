@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-
 export const DEFAULT_SAFETY_MARGIN = 0.1;
 export const COMPACTION_RESERVE_TOKENS = 2048;
 
@@ -7,25 +5,6 @@ export interface ContextMessage {
   readonly role: "system" | "developer" | "user" | "assistant" | "tool";
   readonly content: string;
   readonly reasoningContent?: string;
-}
-
-export type ContextMessageRole = ContextMessage["role"];
-
-export interface CompatibilityKey {
-  readonly provider: string;
-  readonly apiFamily: string;
-  readonly endpoint: string;
-  readonly model: string;
-  readonly effort: string;
-  readonly adapterContractVersion: string;
-}
-
-export interface ReasoningAttachment {
-  readonly compatibilityKey: CompatibilityKey;
-  readonly contextIdentity: string;
-  readonly boundItemIndex: number;
-  readonly boundItemDigest: string;
-  readonly data: string;
 }
 
 export interface CapacityProfile {
@@ -79,58 +58,6 @@ export function estimateMessagesTokens(messages: readonly ContextMessage[]): num
   return total;
 }
 
-export function contextItemDigest(message: ContextMessage): string {
-  return createHash("sha256")
-    .update(JSON.stringify({ role: message.role, content: message.content }))
-    .digest("hex");
-}
-
-export function compatibilityKeyFor(
-  capabilities: {
-    readonly provider: string;
-    readonly apiFamily: string;
-    readonly endpoint: string;
-    readonly model: string;
-    readonly effort: string;
-    readonly adapterContractVersion: string;
-  },
-): CompatibilityKey {
-  return {
-    provider: capabilities.provider,
-    apiFamily: capabilities.apiFamily,
-    endpoint: capabilities.endpoint,
-    model: capabilities.model,
-    effort: capabilities.effort,
-    adapterContractVersion: capabilities.adapterContractVersion,
-  };
-}
-
-export function sameCompatibilityKey(a: CompatibilityKey, b: CompatibilityKey): boolean {
-  return (
-    a.provider === b.provider &&
-    a.apiFamily === b.apiFamily &&
-    a.endpoint === b.endpoint &&
-    a.model === b.model &&
-    a.effort === b.effort &&
-    a.adapterContractVersion === b.adapterContractVersion
-  );
-}
-
-export function attachmentValid(
-  attachment: ReasoningAttachment,
-  key: CompatibilityKey,
-  item: ContextMessage,
-  itemIndex: number,
-  contextIdentity: string,
-): boolean {
-  return (
-    sameCompatibilityKey(attachment.compatibilityKey, key) &&
-    attachment.contextIdentity === contextIdentity &&
-    attachment.boundItemIndex === itemIndex &&
-    attachment.boundItemDigest === contextItemDigest(item)
-  );
-}
-
 export function checkCapacity(input: {
   readonly profile: CapacityProfile;
   readonly messages: readonly ContextMessage[];
@@ -157,18 +84,15 @@ export function checkCapacity(input: {
   };
 }
 
-export function assertCapacity(input: Parameters<typeof checkCapacity>[0]): CapacityCheck {
-  const check = checkCapacity(input);
-  if (!check.admissible) throw new CapacityError(check);
-  return check;
-}
 
 export async function compactMessages(
   messages: readonly ContextMessage[],
   summarize: (older: readonly ContextMessage[]) => Promise<string> | string,
   keepRecent = 2,
 ): Promise<readonly ContextMessage[]> {
-  if (keepRecent < 1) throw new CompactionError("keepRecent must be positive");
+  if (!Number.isInteger(keepRecent) || keepRecent < 1) {
+    throw new CompactionError("keepRecent must be a positive integer");
+  }
   if (messages.length <= keepRecent) return [...messages];
   const splitAt = messages.length - keepRecent;
   const older = messages.slice(0, splitAt);

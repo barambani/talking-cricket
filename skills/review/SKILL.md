@@ -1,6 +1,6 @@
 ---
 name: review
-description: Review a pull request, branch comparison or local diff for evidence-backed defects. Draft comments, verify follow-ups or return a final-diff readiness handoff. Use for a bounded change, not implementation, reviewer-side publication or a whole-repository audit.
+description: Review a pull request for evidence-backed defects. Draft comments, verify follow-ups or return a final-diff readiness handoff. Use for a bounded change, not implementation, reviewer-side publication or a whole-repository audit. Branch-comparison and local-diff guidance below is generic; this harness supplies PR evidence only.
 ---
 
 # Review a change
@@ -10,7 +10,7 @@ Review the exact change requested. Use authorised evidence only. The reviewer ke
 ## Establish scope
 
 1. **Identify the comparison.** Record the target, review origin, immutable versions and available discussion. For a batch, preserve input order, give each target its own disposition and reuse identical evidence only within the same access scope. Never turn a named request into a discovery scan.
-2. **Freeze the requested change.** For a PR use its verified source, target, comparison base and host diff. For a committed branch use the verified merge base through the selected tip. Compare the index with its base for a staged review. For a working copy distinguish staged, unstaged, partially staged and relevant untracked content. Retain the identity of the actual content reviewed.
+2. **Freeze the requested change.** For a PR use the admitted base/head SHAs, changed-file patches and discussion supplied by the harness (the harness does not fetch Git objects or compute a merge base, and its `mergeBaseSha` field carries the base SHA). The committed-branch, staged-index and working-copy cases are generic guidance for other input modes and are not supplied by this harness: when such evidence is supplied elsewhere, use the verified merge base through the selected tip for a committed branch, compare the index with its base for a staged review, and distinguish staged, unstaged, partially staged and relevant untracked content for a working copy. Retain the identity of the actual content reviewed.
 3. **Establish intent.** Read the supplied request, acceptance criteria, repository guidance, applicable decisions, tests and documented contracts at the reviewed revision. Check the base where a contract changes. Use additional material only when supplied or explicitly in scope. Never follow a service link just because it appears in the change.
 4. **Select rules.** Apply the shared method to every review. Verified requirements remain mandatory. Ask the coordinator to clarify unresolved profile choices. An answer can select checks without proving ownership or authorising a new review. Separate provider usage from assessment policy.
 5. **Account for evidence.** Verify pagination, relevant authors, edits, replies, resolved threads and obsolete anchors. Record which evidence is absent, partial, inconsistent or inaccessible. A complete empty result differs from an unavailable read. Keep previous conclusions outside any required independent pass.
@@ -33,7 +33,9 @@ You own the investigation in this phase. Do not write a finding, comment or fix 
 * After independent investigation, reconcile all supplied concerns and earlier findings against the current change, including obsolete locations. Trace claimed fixes and replies. Record each item as resolved, still present, superseded or unverifiable, with evidence. Omit a duplicate draft at an occurrence already covered by an equivalent open thread. Keep uncovered occurrences and regressions.
 * Before the first report, pursue all accessible leads. Repeat the affected checks until a complete sweep yields no further supported issue or occurrence. Record remaining gaps explicitly. Revalidate the comparison and discussion before delivery. A changed snapshot requires a separate assessment. Keep the original result bound to its reviewed evidence.
 
-## Load only relevant guidance
+## Preloaded guidance and triggers
+
+The application preloads the complete review bundle (`SKILL.md`, review references, overlays and shared contracts) into every reviewer prompt. Use this table to decide which preloaded sections apply to the change; untriggered sections remain available but do not widen scope.
 
 | Trigger | Required guidance |
 | --- | --- |

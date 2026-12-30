@@ -1,4 +1,4 @@
-import { isRecord } from "./json.ts";
+import { isRecord, stableStringify } from "./json.ts";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +19,7 @@ export const DEFAULT_CONFIG_PATH = join(homedir(), ".talking-cricket", "agent", 
 export type ProviderId = "openai" | "opencode-go";
 export type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 export type CredentialRole = "github" | ProviderId;
+export const CREDENTIAL_ROLES: readonly CredentialRole[] = ["github", "openai", "opencode-go"];
 
 export interface ModelProfile {
   readonly provider: ProviderId;
@@ -120,6 +121,7 @@ const TOP_LEVEL_KEYS = new Set([
   "reviewer_count",
   "polling",
   "github",
+  "dry_run",
 ]);
 const PROFILE_KEYS = new Set(["provider", "model", "effort"]);
 const STORE_KEYS = new Set(["kind", "command", "store_dir"]);
@@ -127,12 +129,30 @@ const POINTER_PASS_KEYS = new Set(["store", "entry"]);
 const POINTER_KEYCHAIN_KEYS = new Set(["store", "service", "account"]);
 const POLLING_KEYS = new Set(["base_seconds", "active_seconds", "max_idle_seconds"]);
 const GITHUB_KEYS = new Set(["teams"]);
-const credentialRoles = new Set<CredentialRole>(["github", "openai", "opencode-go"]);
+const credentialRoles = new Set<CredentialRole>(CREDENTIAL_ROLES);
+const reservedStoreNames = new Set(["__proto__", "prototype", "constructor"]);
 const providers = new Set<ProviderId>(["openai", "opencode-go"]);
 const efforts = new Set<Effort>(["low", "medium", "high", "xhigh", "max"]);
 const unsafeControl = /[\u0000-\u001f\u007f]/;
+const supportedModelPairs: Readonly<Record<ProviderId, ReadonlySet<string>>> = {
+  openai: new Set(["gpt-6.3-astra"]),
+  "opencode-go": new Set(["deepseek-v4.1-flash"]),
+};
 const passEntryPattern = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 const keychainTextPattern = /^[^\s].*$/;
+const secretStoreNamePattern = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const safePointerLabelChar = /^[A-Za-z0-9._/@-]$/;
+
+function encodePointerLabelField(value: string): string {
+  let encoded = "";
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    const char = String.fromCharCode(code);
+    if (safePointerLabelChar.test(char)) encoded += char;
+    else encoded += `%${code.toString(16).toUpperCase().padStart(4, "0")}`;
+  }
+  return encoded;
+}
 
 function isPositiveInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0;
@@ -194,9 +214,29 @@ function parseSecretStores(
     );
     return {};
   }
-  const stores: Record<string, SecretStore> = {};
+  const stores: Record<string, SecretStore> = Object.create(null) as Record<string, SecretStore>;
   for (const [name, value] of Object.entries(raw)) {
     const path = `secret_stores.${name}`;
+    if (reservedStoreNames.has(name)) {
+      diagnostics.push(
+        diagnostic("store_invalid", path, `Store name "${name}" is reserved.`),
+      );
+      continue;
+    }
+    if (
+      name.length === 0 ||
+      name.length > 128 ||
+      !secretStoreNamePattern.test(name)
+    ) {
+      diagnostics.push(
+        diagnostic(
+          "store_invalid",
+          path,
+          "Store name must be a non-empty identifier using letters, digits, '.', '_' or '-'.",
+        ),
+      );
+      continue;
+    }
     if (!isRecord(value)) {
       diagnostics.push(diagnostic("store_invalid", path, "Store declaration must be an object."));
       continue;
@@ -219,7 +259,12 @@ function parseSecretStores(
     }
     if (kind === "pass") {
       const storeDir = value.store_dir;
-      if (storeDir !== undefined && (typeof storeDir !== "string" || unsafeControl.test(storeDir))) {
+      if (
+        storeDir !== undefined &&
+        (typeof storeDir !== "string" ||
+          storeDir.trim().length === 0 ||
+          unsafeControl.test(storeDir))
+      ) {
         diagnostics.push(
           diagnostic("store_invalid", `${path}.store_dir`, "store_dir must be a valid path string."),
         );
@@ -271,7 +316,7 @@ function parseCredentials(
       continue;
     }
     const storeName = value.store;
-    if (typeof storeName !== "string" || !(storeName in stores)) {
+    if (typeof storeName !== "string" || !Object.hasOwn(stores, storeName)) {
       diagnostics.push(
         diagnostic("pointer_invalid", `${path}.store`, "Reference a declared secret store."),
       );
@@ -298,7 +343,7 @@ function parseCredentials(
         command: store.command,
         ...(store.storeDir === undefined ? {} : { storeDir: store.storeDir }),
         entry,
-        label: `pass:${entry}`,
+        label: `pass:${encodePointerLabelField(storeName)}#${encodePointerLabelField(entry)}`,
       };
     } else {
       checkUnknownKeys(value, POINTER_KEYCHAIN_KEYS, path, diagnostics);
@@ -330,7 +375,7 @@ function parseCredentials(
         command: store.command,
         service,
         account,
-        label: `keychain:${service}#${account}`,
+        label: `keychain:${encodePointerLabelField(storeName)}#${encodePointerLabelField(service)}#${encodePointerLabelField(account)}`,
       };
     }
   }
@@ -349,9 +394,9 @@ function parsePolling(raw: unknown, diagnostics: ConfigDiagnostic[]): PollingCon
     return defaults;
   }
   checkUnknownKeys(raw, POLLING_KEYS, "polling", diagnostics);
-  const base = raw.base_seconds ?? defaults.baseSeconds;
-  const active = raw.active_seconds ?? defaults.activeSeconds;
-  const maxIdle = raw.max_idle_seconds ?? defaults.maxIdleSeconds;
+  const base = raw.base_seconds === undefined ? defaults.baseSeconds : raw.base_seconds;
+  const active = raw.active_seconds === undefined ? defaults.activeSeconds : raw.active_seconds;
+  const maxIdle = raw.max_idle_seconds === undefined ? defaults.maxIdleSeconds : raw.max_idle_seconds;
   if (!isPositiveInteger(base)) {
     diagnostics.push(
       diagnostic("polling_invalid", "polling.base_seconds", "Provide a positive integer."),
@@ -398,7 +443,7 @@ function parseGithub(raw: unknown, diagnostics: ConfigDiagnostic[]): GithubSetti
     return { teams: [] };
   }
   checkUnknownKeys(raw, GITHUB_KEYS, "github", diagnostics);
-  const teams = raw.teams ?? [];
+  const teams = raw.teams === undefined ? [] : raw.teams;
   if (!Array.isArray(teams) || teams.some((team) => typeof team !== "string" || team.trim() === "")) {
     diagnostics.push(
       diagnostic("config_invalid", "github.teams", "teams must be an array of non-empty strings."),
@@ -493,7 +538,15 @@ export function validateConfig(
       model.trim().length > 0
     ) {
       const normalizedModel = model.trim();
-      if (provider === "openai") {
+      if (!supportedModelPairs[provider as ProviderId].has(normalizedModel)) {
+        diagnostics.push(
+          diagnostic(
+            "profile_invalid",
+            "model_profile.model",
+            `Unsupported model ${normalizedModel}; supported pairs are openai/gpt-6.3-astra and opencode-go/deepseek-v4.1-flash.`,
+          ),
+        );
+      } else if (provider === "openai") {
         modelProfile = {
           provider: "openai",
           model: normalizedModel,
@@ -588,18 +641,16 @@ export async function loadConfig(
 export function diffConfig(previous: Config, next: Config): readonly string[] {
   const changes: string[] = [];
   if (previous.schemaVersion !== next.schemaVersion) changes.push("schema_version");
-  if (JSON.stringify(previous.modelProfile) !== JSON.stringify(next.modelProfile)) {
+  if (stableStringify(previous.modelProfile) !== stableStringify(next.modelProfile)) {
     changes.push("model_profile");
   }
-  if (JSON.stringify(previous.secretStores) !== JSON.stringify(next.secretStores)) {
+  if (stableStringify(previous.secretStores) !== stableStringify(next.secretStores)) {
     changes.push("secret_stores");
   }
-  if (JSON.stringify(previous.credentials) !== JSON.stringify(next.credentials)) {
+  if (stableStringify(previous.credentials) !== stableStringify(next.credentials)) {
     changes.push("credentials");
   }
   if (previous.reviewerCount !== next.reviewerCount) changes.push("reviewer_count");
-  if (JSON.stringify(previous.polling) !== JSON.stringify(next.polling)) changes.push("polling");
-  if (JSON.stringify(previous.github) !== JSON.stringify(next.github)) changes.push("github");
   return changes;
 }
 
