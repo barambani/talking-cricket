@@ -180,13 +180,23 @@ test("diffConfig reports nested fields and generation does not affect diff", () 
 });
 
 
-test("config rejects reviewer_count above the supported maximum", () => {
-  assert.throws(
-    () => validateConfig({ ...baseRaw(), reviewer_count: 17 }, "/tmp/config.json", 1),
-    (error: unknown) =>
-      error instanceof ConfigError &&
-      error.diagnostics.some((entry) => entry.code === "config_invalid" && entry.fieldPath === "reviewer_count"),
-  );
+test("config accepts any positive safe-integer reviewer_count and rejects invalid values", () => {
+  for (const reviewerCount of [17, 1000, Number.MAX_SAFE_INTEGER]) {
+    assert.equal(
+      validateConfig({ ...baseRaw(), reviewer_count: reviewerCount }, "/tmp/config.json", 1).reviewerCount,
+      reviewerCount,
+    );
+  }
+  for (const reviewerCount of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(
+      () => validateConfig({ ...baseRaw(), reviewer_count: reviewerCount }, "/tmp/config.json", 1),
+      (error: unknown) =>
+        error instanceof ConfigError &&
+        error.diagnostics.some(
+          (entry) => entry.code === "config_invalid" && entry.fieldPath === "reviewer_count",
+        ),
+    );
+  }
 });
 
 

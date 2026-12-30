@@ -1,0 +1,200 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 880" width="1400" height="880" role="img" aria-labelledby="tc-agents-title tc-agents-desc">
+  <title id="tc-agents-title">Talking Cricket agent structure and communications</title>
+  <desc id="tc-agents-desc">The operator talks to the deterministic app. The app fetches evidence from GitHub, sends independent read-only reviewer prompts to model agents, receives reports, runs synthesis and satisfaction checks with the coordinator model, freezes a result, asks for authority, and hands the frozen result to the deterministic publisher, which alone writes to GitHub and records outcomes in the SQLite ledger.</desc>
+  <defs>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#15233a" stroke-width="1"/>
+    </pattern>
+    <radialGradient id="glow-a" cx="16%" cy="8%" r="48%">
+      <stop offset="0" stop-color="#06b6d4" stop-opacity=".15"/>
+      <stop offset="1" stop-color="#06b6d4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-b" cx="86%" cy="20%" r="42%">
+      <stop offset="0" stop-color="#c4b5fd" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#c4b5fd" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="card-shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="5" stdDeviation="7" flood-color="#000" flood-opacity=".38"/>
+    </filter>
+    <marker id="arrow-teal" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <path d="M0 0 L10 4 L0 8 Z" fill="#2dd4bf"/>
+    </marker>
+    <marker id="arrow-teal-start" markerWidth="10" markerHeight="8" refX="1" refY="4" orient="auto">
+      <path d="M10 0 L0 4 L10 8 Z" fill="#2dd4bf"/>
+    </marker>
+    <marker id="arrow-blue" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <path d="M0 0 L10 4 L0 8 Z" fill="#60a5fa"/>
+    </marker>
+    <marker id="arrow-violet" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <path d="M0 0 L10 4 L0 8 Z" fill="#c4b5fd"/>
+    </marker>
+    <marker id="arrow-rose" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <path d="M0 0 L10 4 L0 8 Z" fill="#fda4af"/>
+    </marker>
+  </defs>
+
+  <style>
+    text { font-family: 'IBM Plex Sans', 'Segoe UI', system-ui, -apple-system, sans-serif; fill: #f5fbff; }
+    .mono { font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .eyebrow { font-size: 11px; font-weight: 650; letter-spacing: 1.6px; fill: #67e8f9; }
+    .meta { font-size: 11px; fill: #8fa5be; text-anchor: end; }
+    .participant { fill: #0b1626; stroke: #23415f; stroke-width: 1.4; filter: url(#card-shadow); }
+    .participant-app { fill: #0d1c2d; stroke: #2dd4bf; stroke-width: 1.6; filter: url(#card-shadow); }
+    .participant-publisher { fill: #1a1320; stroke: #fda4af; stroke-width: 1.6; filter: url(#card-shadow); }
+    .participant-model { fill: #11172b; stroke: #8d7bd8; stroke-width: 1.5; filter: url(#card-shadow); }
+    .title { font-size: 14px; font-weight: 650; text-anchor: middle; }
+    .sub { font-size: 10.5px; fill: #9eb0c7; text-anchor: middle; }
+    .tag { font-size: 9px; font-weight: 650; letter-spacing: .7px; text-anchor: middle; }
+    .region-label { font-size: 10.5px; font-weight: 650; letter-spacing: 1.2px; fill: #b8a8f5; }
+    .msg { font-size: 11.5px; font-weight: 600; text-anchor: middle; }
+    .msg-return { font-size: 11px; font-weight: 550; fill: #b9d4fb; text-anchor: middle; }
+    .msg-note { font-size: 10px; fill: #a9b8cc; text-anchor: middle; }
+    .badge { font-size: 9px; font-weight: 700; fill: #07101e; text-anchor: middle; }
+    .pill { fill: #07101e; stroke-width: 1; }
+    .legend-text { font-size: 10.5px; fill: #9eb0c7; }
+  </style>
+
+  <rect width="1400" height="880" fill="#030711"/>
+  <rect width="1400" height="880" fill="url(#grid)" opacity=".42"/>
+  <rect width="1400" height="880" fill="url(#glow-a)"/>
+  <rect width="1400" height="880" fill="url(#glow-b)"/>
+
+  <text class="eyebrow" x="32" y="34">TALKING CRICKET · AGENTS &amp; AUTHORITY HANDOFF</text>
+  <text class="meta" x="1368" y="34">models propose · harness validates · publisher writes</text>
+
+  <!-- Model-agent region -->
+  <rect x="452" y="52" width="472" height="634" rx="12" fill="#0c1022" fill-opacity=".72" stroke="#8d7bd8" stroke-opacity=".5" stroke-width="1.2" stroke-dasharray="7 6"/>
+  <text class="region-label" x="470" y="76">MODEL AGENTS · PROPOSALS ONLY</text>
+
+  <!-- Lifelines -->
+  <g stroke="#24415d" stroke-width="1.2" stroke-dasharray="4 6">
+    <path d="M105 148 V736"/>
+    <path d="M325 148 V736"/>
+    <path d="M575 148 V736"/>
+    <path d="M800 148 V736"/>
+    <path d="M1030 148 V736"/>
+    <path d="M1270 148 V736"/>
+  </g>
+
+  <!-- Activation bars -->
+  <g fill="#0f2b35" stroke="#2dd4bf" stroke-opacity=".38">
+    <rect x="320" y="170" width="10" height="578" rx="5"/>
+  </g>
+  <g fill="#191536" stroke="#8d7bd8" stroke-opacity=".48">
+    <rect x="570" y="300" width="10" height="148" rx="5"/>
+    <rect x="795" y="485" width="10" height="78" rx="5"/>
+  </g>
+  <g fill="#2a1320" stroke="#fda4af" stroke-opacity=".45">
+    <rect x="1025" y="620" width="10" height="128" rx="5"/>
+  </g>
+
+  <!-- Participants -->
+  <g>
+    <rect class="participant" x="17" y="86" width="176" height="70" rx="12"/>
+    <text class="title" x="105" y="112">Operator</text>
+    <text class="sub" x="105" y="130">natural English</text>
+    <text class="tag" x="105" y="146" fill="#67e8f9">OPERATOR</text>
+  </g>
+  <g>
+    <rect class="participant-app" x="237" y="86" width="176" height="70" rx="12"/>
+    <text class="title" x="325" y="112">App coordinator</text>
+    <text class="sub" x="325" y="130">authority · validation</text>
+    <text class="tag" x="325" y="146" fill="#2dd4bf">DETERMINISTIC</text>
+  </g>
+  <g>
+    <rect class="participant-model" x="487" y="86" width="176" height="70" rx="12"/>
+    <text class="title" x="575" y="112">Reviewer lanes</text>
+    <text class="sub" x="575" y="130">1–16 · read-only</text>
+    <text class="tag" x="575" y="146" fill="#c4b5fd">MODEL AGENTS</text>
+  </g>
+  <g>
+    <rect class="participant-model" x="712" y="86" width="176" height="70" rx="12"/>
+    <text class="title" x="800" y="112">Coordinator model</text>
+    <text class="sub" x="800" y="130">synthesis · satisfaction</text>
+    <text class="tag" x="800" y="146" fill="#c4b5fd">MODEL AGENT</text>
+  </g>
+  <g>
+    <rect class="participant-publisher" x="942" y="86" width="176" height="70" rx="12"/>
+    <text class="title" x="1030" y="112">Publisher</text>
+    <text class="sub" x="1030" y="130">revalidate · ledger</text>
+    <text class="tag" x="1030" y="146" fill="#fda4af">DETERMINISTIC</text>
+  </g>
+  <g>
+    <rect class="participant" x="1182" y="86" width="176" height="70" rx="12"/>
+    <text class="title" x="1270" y="112">GitHub</text>
+    <text class="sub" x="1270" y="130">PR evidence · writes</text>
+    <text class="tag" x="1270" y="146" fill="#93c5fd">EXTERNAL</text>
+  </g>
+
+  <!-- Messages -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <!-- 1 operator -> app -->
+    <path d="M105 190 H317" stroke="#2dd4bf" stroke-width="2.1" marker-end="url(#arrow-teal)"/>
+    <!-- 2 app -> github evidence -->
+    <path d="M333 225 H1262" stroke="#2dd4bf" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+    <!-- 3 github -> app -->
+    <path d="M1262 260 H333" stroke="#60a5fa" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+    <!-- 4 app -> reviewers -->
+    <path d="M333 312 H567" stroke="#2dd4bf" stroke-width="2.1" marker-end="url(#arrow-teal)"/>
+    <!-- 5 reviewers -> app -->
+    <path d="M567 364 H333" stroke="#60a5fa" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+    <!-- 6 app -> reviewers repair -->
+    <path d="M333 406 H567" stroke="#c4b5fd" stroke-width="1.8" stroke-dasharray="7 5" marker-end="url(#arrow-violet)"/>
+    <!-- 7 reviewers -> app revised -->
+    <path d="M567 444 H333" stroke="#60a5fa" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#arrow-blue)"/>
+    <!-- 8 app -> coordinator model -->
+    <path d="M333 498 H792" stroke="#2dd4bf" stroke-width="2.1" marker-end="url(#arrow-teal)"/>
+    <!-- 9 coordinator model -> app -->
+    <path d="M792 540 H333" stroke="#60a5fa" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+    <!-- 10 operator -> app confirm -->
+    <path d="M105 588 H317" stroke="#2dd4bf" stroke-width="2.1" marker-end="url(#arrow-teal)"/>
+    <!-- 11 app -> publisher -->
+    <path d="M333 628 H1022" stroke="#fda4af" stroke-width="2.2" marker-end="url(#arrow-rose)"/>
+    <!-- 12 publisher -> github -->
+    <path d="M1038 668 H1262" stroke="#fda4af" stroke-width="2.1" marker-end="url(#arrow-rose)"/>
+    <!-- 13 github -> publisher -->
+    <path d="M1262 702 H1038" stroke="#60a5fa" stroke-width="1.8" marker-end="url(#arrow-blue)"/>
+    <!-- 14 publisher -> app outcome -->
+    <path d="M1022 738 H333" stroke="#c4b5fd" stroke-width="1.7" stroke-dasharray="6 5" marker-end="url(#arrow-violet)"/>
+  </g>
+
+  <!-- Message labels -->
+  <g>
+    <text class="msg" x="211" y="176">review PR URL</text>
+    <text class="msg" x="798" y="212">fetch pinned evidence</text>
+    <text class="msg-return" x="798" y="248">PR + CI snapshot</text>
+    <text class="msg" x="450" y="300">N independent lanes</text>
+    <text class="msg-note" x="450" y="328">pinned evidence · preloaded skills · no credentials</text>
+    <text class="msg-return" x="450" y="352">reports + gaps</text>
+    <text class="msg" x="450" y="394" fill="#d8ccff">targeted repair · max 2 rounds</text>
+    <text class="msg-return" x="450" y="432">revised reports</text>
+    <text class="msg" x="562" y="486">accepted reports for synthesis + satisfaction</text>
+    <text class="msg-return" x="562" y="528">draft + gate decision</text>
+    <text class="msg" x="211" y="575">confirm exact publish <tspan fill="#9eb0c7">or watch scope</tspan></text>
+    <text class="msg" x="677" y="616" fill="#ffd0d6">frozen result + authority</text>
+    <text class="msg" x="1150" y="656" fill="#ffd0d6">revalidated write</text>
+    <text class="msg-return" x="1150" y="690">remote ID</text>
+    <text class="msg-return" x="677" y="726">posted / failed / indeterminate outcome</text>
+  </g>
+
+  <!-- Durable ledger band -->
+  <rect x="190" y="770" width="1020" height="62" rx="11" fill="#0a1322" stroke="#60a5fa" stroke-opacity=".65" stroke-width="1.3" stroke-dasharray="5 5"/>
+  <path d="M325 742 V770" stroke="#60a5fa" stroke-width="1.4" stroke-dasharray="4 4" marker-end="url(#arrow-blue)"/>
+  <path d="M1030 744 V770" stroke="#60a5fa" stroke-width="1.4" stroke-dasharray="4 4" marker-end="url(#arrow-blue)"/>
+  <text class="title" x="700" y="795" style="text-anchor:middle">SQLite workflow ledger</text>
+  <text class="sub" x="700" y="814">lease · cycles · reports · model calls · write intents · claims · watermarks</text>
+
+  <!-- Legend -->
+  <g transform="translate(40 856)">
+    <text class="legend-text" x="0" y="0" fill="#c8d6e6" font-weight="600">Legend</text>
+    <line x1="58" y1="-4" x2="86" y2="-4" stroke="#2dd4bf" stroke-width="2"/>
+    <text class="legend-text" x="92" y="0">request / prompt</text>
+    <line x1="208" y1="-4" x2="236" y2="-4" stroke="#60a5fa" stroke-width="2"/>
+    <text class="legend-text" x="242" y="0">evidence / returned result</text>
+    <line x1="394" y1="-4" x2="422" y2="-4" stroke="#c4b5fd" stroke-width="2" stroke-dasharray="5 4"/>
+    <text class="legend-text" x="428" y="0">bounded repair / outcome</text>
+    <line x1="594" y1="-4" x2="622" y2="-4" stroke="#fda4af" stroke-width="2"/>
+    <text class="legend-text" x="628" y="0">authority &amp; remote write</text>
+  </g>
+</svg>

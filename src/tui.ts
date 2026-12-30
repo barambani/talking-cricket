@@ -147,6 +147,7 @@ const COLORS = {
   red: "\x1b[38;5;203m",
   green: "\x1b[38;5;114m",
   yellow: "\x1b[38;5;221m",
+  running: "\x1b[38;5;178m",
   cyan: "\x1b[38;5;80m",
   coordinator: "\x1b[38;5;68m",
   boldCyan: "\x1b[1;38;5;80m",
@@ -431,7 +432,9 @@ class TuiRenderer {
     this.clearStatus();
     const lines = this.statusProvider?.() ?? [];
     if (lines.length === 0) return;
-    const wrapped = lines.flatMap((line) => wrapLine(line, this.width));
+    const wrapped = lines.flatMap((line) =>
+      wrapLine(line, this.width).map((wrappedLine) => this.paint("running", wrappedLine)),
+    );
     this.output.write(`${wrapped.join("\n")}\n`);
     this.lastStatusLines = wrapped.length;
   }

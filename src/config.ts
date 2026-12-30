@@ -4,14 +4,12 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 export const SCHEMA_VERSION = 1 as const;
-export const MAX_REVIEWER_COUNT = 16;
 
 export function isValidReviewerCount(value: unknown): value is number {
   return (
     typeof value === "number" &&
     Number.isSafeInteger(value) &&
-    value >= 1 &&
-    value <= MAX_REVIEWER_COUNT
+    value >= 1
   );
 }
 export const DEFAULT_CONFIG_PATH = join(homedir(), ".talking-cricket", "agent", "config.json");
@@ -566,7 +564,7 @@ export function validateConfig(
       diagnostic(
         "config_invalid",
         "reviewer_count",
-        `reviewer_count must be a positive integer no greater than ${MAX_REVIEWER_COUNT}.`,
+        "reviewer_count must be a positive integer.",
       ),
     );
   }

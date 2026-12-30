@@ -1,0 +1,183 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1520 640" width="1520" height="640" role="img" aria-labelledby="tc-workflow-title tc-workflow-desc">
+  <title id="tc-workflow-title">Talking Cricket review and publish workflow</title>
+  <desc id="tc-workflow-desc">A request moves through preflight, pinned evidence, independent reviewer lanes, consolidation and satisfaction checks, a frozen result, and an authorised deterministic publish. Repair loops stop after two rounds; failure paths block, unconverge, or stop unsafe writes without publishing.</desc>
+  <defs>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#15233a" stroke-width="1"/>
+    </pattern>
+    <radialGradient id="glow-a" cx="16%" cy="8%" r="48%">
+      <stop offset="0" stop-color="#06b6d4" stop-opacity=".15"/>
+      <stop offset="1" stop-color="#06b6d4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-b" cx="86%" cy="22%" r="42%">
+      <stop offset="0" stop-color="#c4b5fd" stop-opacity=".12"/>
+      <stop offset="1" stop-color="#c4b5fd" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="card-shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="5" stdDeviation="7" flood-color="#000" flood-opacity=".38"/>
+    </filter>
+    <marker id="arrow-teal" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <path d="M0 0 L10 4 L0 8 Z" fill="#2dd4bf"/>
+    </marker>
+    <marker id="arrow-violet" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <path d="M0 0 L10 4 L0 8 Z" fill="#c4b5fd"/>
+    </marker>
+    <marker id="arrow-rose" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto">
+      <path d="M0 0 L10 4 L0 8 Z" fill="#fda4af"/>
+    </marker>
+  </defs>
+
+  <style>
+    text { font-family: 'IBM Plex Sans', 'Segoe UI', system-ui, -apple-system, sans-serif; fill: #f5fbff; }
+    .mono { font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .eyebrow { font-size: 11px; font-weight: 650; letter-spacing: 1.6px; fill: #67e8f9; }
+    .meta { font-size: 11px; fill: #8fa5be; text-anchor: end; }
+    .card { fill: #0b1626; stroke: #23415f; stroke-width: 1.4; filter: url(#card-shadow); }
+    .card-stop { fill: #130d17; stroke: #9f5260; stroke-width: 1.4; filter: url(#card-shadow); }
+    .title { font-size: 14px; font-weight: 650; }
+    .sub { font-size: 10.5px; fill: #9eb0c7; }
+    .tag { font-size: 9.5px; font-weight: 650; letter-spacing: .7px; }
+    .num { font-size: 10.5px; font-weight: 700; fill: #67e8f9; }
+    .edge-label { font-size: 10px; font-weight: 600; fill: #c8d6e6; text-anchor: middle; }
+    .pill { fill: #07101e; stroke-width: 1; }
+    .legend-text { font-size: 10.5px; fill: #9eb0c7; }
+  </style>
+
+  <rect width="1520" height="640" fill="#030711"/>
+  <rect width="1520" height="640" fill="url(#grid)" opacity=".42"/>
+  <rect width="1520" height="640" fill="url(#glow-a)"/>
+  <rect width="1520" height="640" fill="url(#glow-b)"/>
+
+  <text class="eyebrow" x="32" y="34">TALKING CRICKET · ONE REVIEW CYCLE</text>
+  <text class="meta" x="1488" y="34">nothing is written until frozen and authorised</text>
+
+  <!-- Main flow connectors -->
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M190 145 H247" stroke="#2dd4bf" stroke-width="2.2" marker-end="url(#arrow-teal)"/>
+    <path d="M407 145 H462" stroke="#2dd4bf" stroke-width="2.2" marker-end="url(#arrow-teal)"/>
+    <path d="M622 145 H677" stroke="#2dd4bf" stroke-width="2.2" marker-end="url(#arrow-teal)"/>
+    <path d="M837 145 H892" stroke="#2dd4bf" stroke-width="2.2" marker-end="url(#arrow-teal)"/>
+    <path d="M1052 145 H1107" stroke="#2dd4bf" stroke-width="2.2" marker-end="url(#arrow-teal)"/>
+    <path d="M1267 145 H1322" stroke="#2dd4bf" stroke-width="2.2" marker-end="url(#arrow-teal)"/>
+
+    <!-- Bounded repair / revision loop -->
+    <path d="M990 200 V270 H760 V207" stroke="#c4b5fd" stroke-width="1.9" stroke-dasharray="7 5" marker-end="url(#arrow-violet)"/>
+
+    <!-- Safe failure paths -->
+    <path d="M326 200 V350" stroke="#fda4af" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#arrow-rose)"/>
+    <path d="M720 200 V350" stroke="#fda4af" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#arrow-rose)"/>
+    <path d="M1406 200 V272 H1250 V350" stroke="#fda4af" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#arrow-rose)"/>
+  </g>
+
+  <!-- Main row cards -->
+  <g>
+    <rect class="card" x="30" y="90" width="158" height="110" rx="12"/>
+    <text class="num" x="48" y="116">01</text>
+    <text class="title" x="68" y="115">Request</text>
+    <text class="sub" x="48" y="146">PR URL or</text>
+    <text class="sub" x="48" y="160">repository</text>
+    <text class="tag" x="48" y="184" fill="#67e8f9">OPERATOR</text>
+  </g>
+  <g>
+    <rect class="card" x="247" y="90" width="158" height="110" rx="12"/>
+    <text class="num" x="265" y="116">02</text>
+    <text class="title" x="285" y="115">Preflight</text>
+    <text class="sub" x="265" y="146">config · lease · probe</text>
+    <text class="sub" x="265" y="160">GitHub principal</text>
+    <text class="tag" x="265" y="184" fill="#67e8f9">APP</text>
+  </g>
+  <g>
+    <rect class="card" x="462" y="90" width="158" height="110" rx="12"/>
+    <text class="num" x="480" y="116">03</text>
+    <text class="title" x="500" y="115">Pinned evidence</text>
+    <text class="sub" x="480" y="146">PR · files · discussion</text>
+    <text class="sub" x="480" y="160">CI at the pinned SHA</text>
+    <text class="tag" x="480" y="184" fill="#93c5fd">READ-ONLY</text>
+  </g>
+  <g>
+    <rect class="card" x="677" y="90" width="158" height="110" rx="12"/>
+    <text class="num" x="695" y="116">04</text>
+    <text class="title" x="715" y="115">Review lanes</text>
+    <text class="sub" x="695" y="146">1–16 parallel lanes</text>
+    <text class="sub" x="695" y="160">validate · repair gaps</text>
+    <text class="tag" x="695" y="184" fill="#c4b5fd">MODEL · READ-ONLY</text>
+  </g>
+  <g>
+    <rect class="card" x="892" y="90" width="158" height="110" rx="12"/>
+    <text class="num" x="910" y="116">05</text>
+    <text class="title" x="930" y="115">Consolidate</text>
+    <text class="sub" x="910" y="146">synthesis + satisfaction</text>
+    <text class="sub" x="910" y="160">targeted revisions</text>
+    <text class="tag" x="910" y="184" fill="#c4b5fd">MODEL + GATE</text>
+  </g>
+  <g>
+    <rect class="card" x="1107" y="90" width="158" height="110" rx="12"/>
+    <text class="num" x="1125" y="116">06</text>
+    <text class="title" x="1145" y="115">Freeze</text>
+    <text class="sub" x="1125" y="146">verdict · pin · digest</text>
+    <text class="sub" x="1125" y="160">exact proposed comments</text>
+    <text class="tag" x="1125" y="184" fill="#67e8f9">APP</text>
+  </g>
+  <g>
+    <rect class="card" x="1322" y="90" width="158" height="110" rx="12"/>
+    <text class="num" x="1340" y="116">07</text>
+    <text class="title" x="1360" y="115">Publish</text>
+    <text class="sub" x="1340" y="146">confirm or watch scope</text>
+    <text class="sub" x="1340" y="160">revalidate · write</text>
+    <text class="tag" x="1340" y="184" fill="#fda4af">WRITE PATH</text>
+  </g>
+
+  <!-- Repair loop label -->
+  <rect class="pill" x="780" y="234" width="190" height="22" rx="11" stroke="#c4b5fd" stroke-opacity=".5"/>
+  <text class="edge-label" x="875" y="249">repair / revise · max 2 rounds</text>
+
+  <!-- Failure band -->
+  <text class="eyebrow" x="760" y="514" text-anchor="middle" style="font-size:10px; fill:#fda4af">SAFE STOPS · NOTHING IS PUBLISHED WITHOUT A FROZEN RESULT AND EXPLICIT AUTHORITY</text>
+  <rect x="24" y="332" width="1472" height="196" rx="12" fill="#0a0d18" fill-opacity=".72" stroke="#7f3440" stroke-width="1.2" stroke-dasharray="7 6"/>
+
+  <!-- Failure edge labels -->
+  <g>
+    <rect class="pill" x="342" y="262" width="108" height="20" rx="10" stroke="#fda4af" stroke-opacity=".45"/>
+    <text class="edge-label" x="396" y="276">config / auth fail</text>
+    <rect class="pill" x="590" y="278" width="118" height="20" rx="10" stroke="#fda4af" stroke-opacity=".45"/>
+    <text class="edge-label" x="649" y="292">rounds exhausted</text>
+    <rect class="pill" x="1284" y="282" width="124" height="20" rx="10" stroke="#fda4af" stroke-opacity=".45"/>
+    <text class="edge-label" x="1346" y="296">guard rejects write</text>
+  </g>
+
+  <!-- Failure cards -->
+  <g>
+    <rect class="card-stop" x="110" y="360" width="440" height="96" rx="12"/>
+    <path d="M138 386 L150 398 M150 386 L138 398" stroke="#fda4af" stroke-width="1.7" stroke-linecap="round"/>
+    <text class="title" x="166" y="396">Blocked before review</text>
+    <text class="sub" x="134" y="420">invalid config · no lease · failed capability probe · credential failure</text>
+    <text class="sub" x="134" y="436">Nothing is admitted and nothing is written.</text>
+  </g>
+  <g>
+    <rect class="card-stop" x="570" y="360" width="440" height="96" rx="12"/>
+    <path d="M598 386 L610 398 M610 386 L598 398" stroke="#fda4af" stroke-width="1.7" stroke-linecap="round"/>
+    <text class="title" x="626" y="396">Unconverged or failed</text>
+    <text class="sub" x="594" y="420">missing/invalid reviewer slots · unsatisfying draft · two-round bound reached</text>
+    <text class="sub" x="594" y="436">No publishable result exists; the failure is recorded.</text>
+  </g>
+  <g>
+    <rect class="card-stop" x="1030" y="360" width="440" height="96" rx="12"/>
+    <path d="M1058 386 L1070 398 M1070 386 L1058 398" stroke="#fda4af" stroke-width="1.7" stroke-linecap="round"/>
+    <text class="title" x="1086" y="396">Write blocked or reconciled</text>
+    <text class="sub" x="1054" y="420">declined confirmation · stale PR pin · bad anchor · unresolved intent</text>
+    <text class="sub" x="1054" y="436">Deterministic guards stop or reconcile; no blind retry.</text>
+  </g>
+
+  <!-- Legend -->
+  <g transform="translate(36 574)">
+    <text class="legend-text" x="0" y="0" fill="#c8d6e6" font-weight="600">Legend</text>
+    <line x1="58" y1="-4" x2="86" y2="-4" stroke="#2dd4bf" stroke-width="2"/>
+    <text class="legend-text" x="92" y="0">main path</text>
+    <line x1="164" y1="-4" x2="192" y2="-4" stroke="#c4b5fd" stroke-width="2" stroke-dasharray="5 4"/>
+    <text class="legend-text" x="198" y="0">bounded repair / revision</text>
+    <line x1="356" y1="-4" x2="384" y2="-4" stroke="#fda4af" stroke-width="2" stroke-dasharray="5 4"/>
+    <text class="legend-text" x="390" y="0">safe stop</text>
+    <text class="legend-text" x="488" y="0" fill="#c8d6e6">At most two follow-up rounds · review never writes · publisher revalidates every write</text>
+  </g>
+</svg>

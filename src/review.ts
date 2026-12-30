@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isRecord, parseStringArrayJson } from "./json.ts";
-import { MAX_REVIEWER_COUNT, isValidReviewerCount, type ModelProfile } from "./config.ts";
+import { isValidReviewerCount, type ModelProfile } from "./config.ts";
 import { coordinatorInstructions, reviewInstructions, type SkillBundle } from "./skills.ts";
 import { isWatchAction, parsePrUrl, type CheckRunEvidence, type PullEvidence } from "./github.ts";
 import {
@@ -690,7 +690,7 @@ export type ReviewRunResult =
 
 export async function runReviewCycle(input: ReviewRunInput): Promise<ReviewRunResult> {
   if (!isValidReviewerCount(input.reviewerCount)) {
-    throw new ReviewValidationError(`reviewerCount must be an integer between 1 and ${MAX_REVIEWER_COUNT}`);
+    throw new ReviewValidationError("reviewerCount must be a positive integer");
   }
   const parsedUrl = parsePrUrl(input.prUrl);
   const cycleId = input.cycleId ?? randomUUID();

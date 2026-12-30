@@ -4,7 +4,6 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_CONFIG_PATH,
-  MAX_REVIEWER_COUNT,
   isValidReviewerCount,
   loadConfig,
   reloadConfig,
@@ -1257,7 +1256,7 @@ export class App {
     if (!isValidReviewerCount(reviewerCount)) {
       throw new AppError(
         "app_invalid",
-        `reviewerCount must be an integer between 1 and ${MAX_REVIEWER_COUNT}`,
+        "reviewerCount must be a positive integer",
       );
     }
     this.ensureCapabilityProbe();
@@ -1785,7 +1784,7 @@ const INTENT_SCHEMA: JsonSchema = {
     reply: { type: "string", maxLength: 4000 },
     actionKind: { type: "string", enum: ACTION_KIND_VALUES },
     url: { type: "string", maxLength: 2048 },
-    reviewerCount: { type: "integer", minimum: 1, maximum: MAX_REVIEWER_COUNT },
+    reviewerCount: { type: "integer", minimum: 1 },
     repos: { type: "array", maxItems: 20, items: { type: "string", maxLength: 100 } },
     permittedActions: { type: "array", maxItems: 4, items: { type: "string" } },
     provenanceText: { type: "string", maxLength: 2000 },
@@ -2682,7 +2681,7 @@ export class ConversationCoordinator {
     if (reviewerCount !== undefined && !isValidReviewerCount(reviewerCount)) {
       throw new AppError(
         "app_invalid",
-        `reviewerCount must be an integer between 1 and ${MAX_REVIEWER_COUNT}`,
+        "reviewerCount must be a positive integer",
       );
     }
     const listing = await this.app.listOpenPrs(repoUrl);

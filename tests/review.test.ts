@@ -1654,7 +1654,7 @@ test("runReviewCycle rejects invalid reviewer counts at the engine boundary", as
       { provider: "opencode-go", model: "deepseek-v4.1-flash" },
       () => ({ kind: "final", text: "{}", parsed: report(), usage: reportedUsage(1, 1, 0, 2) }),
     );
-    for (const reviewerCount of [0, -1, 17]) {
+    for (const reviewerCount of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
       await assert.rejects(
         () =>
           runReviewCycle({

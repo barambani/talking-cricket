@@ -1242,12 +1242,14 @@ test("empty proposed-comment sections are omitted instead of printing none", () 
 });
 
 
-test("reviewer count overrides are bounded and huge counts are ignored", async () => {
+test("reviewer count overrides must be positive and unsafe counts are ignored", async () => {
   await withApp(async ({ app }) => {
-    await assert.rejects(
-      () => app.review("https://github.com/acme/widget/pull/7", { reviewerCount: 17 }),
-      (error: unknown) => error instanceof AppError && error.code === "app_invalid",
-    );
+    for (const reviewerCount of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      await assert.rejects(
+        () => app.review("https://github.com/acme/widget/pull/7", { reviewerCount }),
+        (error: unknown) => error instanceof AppError && error.code === "app_invalid",
+      );
+    }
     let current = "https://github.com/acme/widget/pull/7";
     const provider = new FakeProvider(
       { provider: "opencode-go", model: "deepseek-v4.1-flash" },

@@ -569,6 +569,37 @@ test("tui banner sanitizes model and log path control characters", async () => {
   assert.ok(text.includes("Logs   logs/"));
 });
 
+test("tui paints running reviewer status in darkish yellow", async () => {
+  const { input, output, printed } = makeTuiHarness(true);
+  let listener: ((event: unknown) => void) | undefined;
+  const app = fakeApp(
+    async () => {
+      listener?.({
+        kind: "review.started",
+        repoFullName: "acme/widget",
+        prNumber: 7,
+        profile: { provider: "opencode-go", model: "deepseek-v4.1-flash" },
+        reviewerCount: 1,
+      });
+      listener?.({ kind: "review.reviewer_started", slot: 1 });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      return "Done.";
+    },
+    (fn) => {
+      listener = fn;
+      return () => {
+        listener = undefined;
+      };
+    },
+  );
+  const running = runTui(app, { input, output });
+  setImmediate(() => input.write("review\nexit\n"));
+  await running;
+  const text = printed();
+  assert.ok(text.includes("\x1b[38;5;178m"));
+  assert.ok(stripVTControlCharacters(text).includes("Reviewer 1/1 · assembling evidence context"));
+});
+
 test("tui labels failed reviews and clears the live phase before the reply", async () => {
   const { input, output, printed } = makeTuiHarness(true);
   let listener: ((event: unknown) => void) | undefined;
