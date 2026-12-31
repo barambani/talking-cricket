@@ -213,7 +213,7 @@ test("cli tui forwards injected input and output streams", async () => {
   });
   setImmediate(() => (input as unknown as PassThrough).write("hello\nexit\n"));
   assert.equal(await running, 0);
-  assert.ok(printed.includes("Talking Cricket 0.1.0"));
+  assert.ok(printed.includes("Talking Cricket 0.2.0"));
   assert.ok(printed.includes("Reply: hello"));
 });
 
@@ -754,7 +754,7 @@ test("main drains redirected TUI output before exiting 130 on SIGINT", { timeout
     child.kill("SIGINT");
     const code = await new Promise<number | null>((resolve) => child.once("exit", (value) => resolve(value)));
     assert.equal(code, 130, `${stdout}${stderr}`);
-    assert.ok(stdout.includes("Talking Cricket 0.1.0"), stdout + stderr);
+    assert.ok(stdout.includes("Talking Cricket 0.2.0"), stdout + stderr);
     assert.ok(stdout.includes("Ctrl+C also exits."), stdout + stderr);
     assert.ok(stdout.includes("❯ "), stdout + stderr);
   } finally {

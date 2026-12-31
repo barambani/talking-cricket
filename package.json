@@ -1,6 +1,6 @@
 {
   "name": "talking-cricket",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Application-controlled pull request review harness with independent reviewers and monitoring watches.",

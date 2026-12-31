@@ -79,7 +79,7 @@ test("tui renders banner, accepts input and exits cleanly without TTY", async ()
   const running = runTui(app, { input, output });
   setImmediate(() => input.write("hello\nexit\n"));
   await running;
-  assert.ok(printed().includes("Talking Cricket 0.1.0"));
+  assert.ok(printed().includes("Talking Cricket 0.2.0"));
   assert.ok(printed().includes("DRY-RUN"));
   assert.ok(printed().includes("You said: hello"));
   assert.ok(printed().includes("Location: src/a.ts:2 (https://github.com/acme/widget/blob/head/src/a.ts#L2)"));

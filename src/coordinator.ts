@@ -95,7 +95,7 @@ export type AppErrorCode =
   | "capability_unsupported"
   | "app_invalid";
 
-export const HARNESS_VERSION = "0.1.0";
+export const HARNESS_VERSION = "0.2.0";
 const DEFAULT_SKILL_ROOT = fileURLToPath(new URL("..", import.meta.url));
 export const PROBE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 export const ALL_REVIEW_ACTIONS = ["comment", "approve", "reply", "resolve_thread"] as const;
