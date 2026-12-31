@@ -29,7 +29,7 @@ A watch is a durable rule, confirmed by the operator, for reviewing pull request
 
 Autonomy is bounded by explicit rules:
 
-- **Only new activity is reviewed.** Each watch records the head commit, comparison, discussion and CI state it has already processed. Events are claimed before review, and comments posted by Talking Cricket are excluded so a watch does not react to its own writes.
+- **Only new activity is reviewed.** Each watch records the head commit, comparison, and discussion/review state it has already processed. CI evidence is fetched for each review but is not persisted in watch watermarks or included in the activity digest. Events are claimed before review, and comments posted by Talking Cricket are excluded so a watch does not react to its own writes.
 - **Each pass is explicit.** There is no background daemon or automatic scheduler. A pass runs when you call `poll-once` (or `app.pollOnce()` from your own automation). One pass checks currently open matching pull requests, reviews new activity, publishes within the watch's authority, and reports any errors.
 - **Manual polling preserves active watches.** Headless `poll-once` keeps active workspace watches running across process restarts. Other commands pause active watches on startup until you reconfirm them.
 - **Stopping and reconfirmation are explicit.** A stopped watch is terminal. A paused watch can be reconfirmed with either a fresh baseline or catch-up behaviour. Unsupported filters such as title, author or label rules are declined rather than interpreted loosely.
@@ -87,7 +87,7 @@ node src/main.ts review https://github.com/<owner>/<repo>/pull/<number>
 
 - `make run` starts the terminal interface. Use `make dry-run` (or `make run dry_run=true`) for dry-run mode.
 - `probe` verifies that the configured model supports the required structured responses.
-- `review` accepts one pull request URL, or a repository URL/`owner/repo` to review every open pull request. Live publishing confirmations are queued one pull request at a time.
+- `review` accepts one pull request URL. In the conversational TUI, you can also provide a repository URL or `owner/repo` to review every open pull request; live publishing confirmations are queued one pull request at a time.
 - Add `--dry-run` to headless commands to record intended writes as no-ops for that process.
 
 ### Command line
@@ -111,7 +111,7 @@ node src/main.ts --version
 - `--dry-run` fixes the process in dry-run mode; `--config <path>` selects a configuration file; `--log-level` controls log detail.
 - `reload-config` validates a new configuration as a whole and reports any problems. A non-empty field change pauses active watches, invalidates pending confirmations, and refreshes cached credentials or client state where needed.
 - `credential-rebind` clears cached credentials, verifies the GitHub account again, and clears write blocks caused by permission failures.
-- `status` shows the current workspace, recent reviews, watches and unresolved writes. Only one process can own a workspace at a time; a second process exits with `owner_active`.
+- `status` shows the current workspace, credentials and GitHub binding, watches and activations, write intents and write blocks, and model-call provenance and counts. Only one process can own a workspace at a time; a second process exits with `owner_active`.
 - `poll-once` runs one polling pass over active workspace watches and exits non-zero when errors are recorded.
 - `reconcile-writes` checks GitHub to resolve unresolved writes where possible. It exits non-zero if unresolved intents remain or reconciliation fails.
 

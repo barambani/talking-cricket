@@ -539,6 +539,76 @@ test("poll once reviews matching PR under watch with dry-run no-op", async () =>
 });
 
 
+test("preserveActiveWatches keeps earlier-session activations active for headless poll-once", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "tc-preserve-watches-"));
+  const configPath = join(dir, "config.json");
+  const storePath = join(dir, "workflow.sqlite");
+  await writeFile(configPath, JSON.stringify(rawConfig()), "utf8");
+  const config = validateConfig(rawConfig(), configPath, 1);
+  const github = new FakeGitHub();
+  try {
+    const first = await App.create({
+      configPath,
+      storePath,
+      dryRun: true,
+      secretResolver: makeResolver(config),
+      providerFactory: makeProviderFactory(),
+      githubFactory: () => github as never,
+      skillRoot: process.cwd(),
+    });
+    try {
+      await first.probeProfile();
+      const proposal = first.createWatchProposal({
+        repos: ["acme/widget"],
+        permittedActions: ["comment"],
+        provenanceText: "monitor",
+      });
+      await first.confirmWatchProposal(proposal);
+      assert.equal(first.store.listActivations()[0]?.state, "active");
+    } finally {
+      first.close();
+    }
+
+    const preserved = await App.create({
+      configPath,
+      storePath,
+      dryRun: true,
+      preserveActiveWatches: true,
+      secretResolver: makeResolver(config),
+      providerFactory: makeProviderFactory(),
+      githubFactory: () => github as never,
+      skillRoot: process.cwd(),
+    });
+    try {
+      assert.equal(preserved.store.listActivations()[0]?.state, "active");
+      github.openPulls = [makePull(7, "Fix")];
+      const result = await preserved.pollOnce();
+      assert.equal(result.matched, 1);
+      assert.equal(result.claimed, 1);
+      assert.equal(result.processed, 1);
+    } finally {
+      preserved.close();
+    }
+
+    const defaultStartup = await App.create({
+      configPath,
+      storePath,
+      dryRun: true,
+      secretResolver: makeResolver(config),
+      providerFactory: makeProviderFactory(),
+      githubFactory: () => github as never,
+      skillRoot: process.cwd(),
+    });
+    try {
+      assert.equal(defaultStartup.store.listActivations()[0]?.state, "interrupted_pending_reconfirmation");
+    } finally {
+      defaultStartup.close();
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("pollOnce surfaces principal_changed discovered during a watch review", async () => {
   await withApp(async ({ app, github }) => {
     const proposal = app.createWatchProposal({

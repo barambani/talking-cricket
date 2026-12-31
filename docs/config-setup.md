@@ -170,7 +170,7 @@ The log appends without built-in rotation or pruning, and the workflow database 
 - `config_invalid`: invalid JSON, unknown field, unsupported `schema_version`, invalid `reviewer_count` (must be a positive integer), or invalid `github.teams` (must be an array of non-empty strings; explicit `null` is rejected).
 - `dry_run_not_allowed`: remove `dry_run` from configuration and use `--dry-run`.
 - `pointer_invalid`: a safe relative `pass` entry, a non-empty safe Keychain service and account, or a declared secret store reference is required.
-- `profile_invalid`: use `openai` with a model string and optional `effort` (defaults to `low`; valid values are `low` through `max`), or use `opencode-go` with no `effort` field.
+- `profile_invalid`: use `openai` with `gpt-6.3-astra` and optional `effort` (defaults to `low`; valid values are `low` through `max`), or use `opencode-go` with `deepseek-v4.1-flash` and no `effort` field.
 - `store_invalid`: `secret_stores` must be an object of `pass` or `keychain` declarations with a non-empty command containing no ASCII C0 control characters or DEL. `store_dir` is valid only for `pass`. Store names `__proto__`, `prototype` and `constructor` are reserved.
 - `polling_invalid`: `base_seconds`, `active_seconds` and `max_idle_seconds` must be positive integers satisfying `active_seconds <= base_seconds <= max_idle_seconds`. Omitted fields use defaults; explicit `null` is rejected.
 
